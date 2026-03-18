@@ -324,11 +324,12 @@ typedef struct CXLPoison {
 typedef QLIST_HEAD(, CXLPoison) CXLPoisonList;
 #define CXL_POISON_LIST_LIMIT 256
 
-/* Does this QEMU device represent a CXL Host or CXL device? */
 typedef enum CXLAccelSocketRole {
     CXL_ACCEL_SOCKET_ROLE_HOST,
     CXL_ACCEL_SOCKET_ROLE_DEVICE,
 } CXLAccelSocketRole;
+
+typedef struct CXLFixedWindow CXLFixedWindow;
 
 struct CXLType3Dev {
     /* Private */
@@ -342,6 +343,8 @@ struct CXLType3Dev {
     uint64_t sn;
 
     /* State */
+    MemoryRegion direct_mr[CXL_HDM_DECODER_COUNT];
+    CXLFixedWindow *direct_mr_fw[CXL_HDM_DECODER_COUNT];
     AddressSpace hostvmem_as;
     AddressSpace hostpmem_as;
     CXLComponentState cxl_cstate;

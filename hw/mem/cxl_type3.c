@@ -385,6 +385,8 @@ void hdm_decoder_commit(CXLType3Dev *ct3d, int which)
     ctrl = FIELD_DP32(ctrl, CXL_HDM_DECODER0_CTRL, COMMITTED, 1);
 
     stl_le_p(cache_mem + R_CXL_HDM_DECODER0_CTRL, ctrl);
+
+    cfmws_update_non_interleaved(true);
 }
 
 void hdm_decoder_uncommit(CXLType3Dev *ct3d, int which)
@@ -399,8 +401,9 @@ void hdm_decoder_uncommit(CXLType3Dev *ct3d, int which)
 
     ctrl = FIELD_DP32(ctrl, CXL_HDM_DECODER0_CTRL, ERR, 0);
     ctrl = FIELD_DP32(ctrl, CXL_HDM_DECODER0_CTRL, COMMITTED, 0);
-
     stl_le_p(cache_mem + R_CXL_HDM_DECODER0_CTRL, ctrl);
+
+    cfmws_update_non_interleaved(false);
 }
 
 void ct3d_reg_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
