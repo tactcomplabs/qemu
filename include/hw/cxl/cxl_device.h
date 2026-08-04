@@ -14,6 +14,11 @@
 #include "hw/pci/pci_device.h"
 #include "hw/register.h"
 #include "hw/cxl/cxl_events.h"
+/* Socket Headers */
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <errno.h>
+#include <unistd.h>
 
 /*
  * The following is how a CXL device's Memory Device registers are laid out.
@@ -345,6 +350,13 @@ struct CXLType3Dev {
     unsigned int poison_list_cnt;
     bool poison_list_overflowed;
     uint64_t poison_list_overflow_ts;
+
+    /* Socket Fields */
+    int listen_fd;
+    int sockfd;
+    struct sockaddr_un addr;
+    char *socket_path;
+    bool socket_server;
 };
 
 #define TYPE_CXL_TYPE3 "cxl-type3"
