@@ -322,6 +322,12 @@ typedef struct CXLPoison {
 typedef QLIST_HEAD(, CXLPoison) CXLPoisonList;
 #define CXL_POISON_LIST_LIMIT 256
 
+// Does this QEMU device represent a CXL Host or CXL device?
+typedef enum CXLAccelSocketRole {
+    CXL_ACCEL_SOCKET_ROLE_HOST,
+    CXL_ACCEL_SOCKET_ROLE_DEVICE,
+} CXLAccelSocketRole;
+
 struct CXLType3Dev {
     /* Private */
     PCIDevice parent_obj;
@@ -356,7 +362,8 @@ struct CXLType3Dev {
     int sockfd;
     struct sockaddr_un addr;
     char *socket_path;
-    bool socket_server;
+    char *socket_role_str;
+    CXLAccelSocketRole socket_role;
 };
 
 #define TYPE_CXL_TYPE3 "cxl-type3"

@@ -886,10 +886,9 @@ static Property cxl_accel_props[] = {
                        CXLType3Dev,
                        socket_path),
 
-    DEFINE_PROP_BOOL("socket-server",
-                     CXLType3Dev,
-                     socket_server,
-                     false),
+    DEFINE_PROP_STRING("socket-role",
+                       CXLType3Dev,
+                       socket_role_str),
 
     DEFINE_PROP_END_OF_LIST(),
 };
@@ -1705,8 +1704,20 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
         return;
     }
 
+    if (strcmp(ct3d->socket_role_str, "device") == 0) {
+        ct3d->socket_role = CXL_ACCEL_SOCKET_ROLE_DEVICE;
+    }
+    else if (strcmp(ct3d->socket_role_str, "host") == 0) {
+        ct3d->socket_role = CXL_ACCEL_SOCKET_ROLE_HOST;
+    }
+    else {
+        error_setg(errp, 
+        "cxl-accel unknown socket role %s, must be device or host",
+        ct3d->socket_role_str);
+    }
 
-    if (ct3d->socket_server) {
+
+    if (ct3d->socket_role == CXL_ACCEL_SOCKET_ROLE_HOST) {
 
         ret = cxl_accel_socket_listen(ct3d);
 
