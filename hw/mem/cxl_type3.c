@@ -730,9 +730,6 @@ static void ct3_realize(PCIDevice *pci_dev, Error **errp)
         goto err_release_cdat;
     }
     cxl_event_init(&ct3d->cxl_dstate, 2);
-    /* added socket fd */
-    ct3d->sockfd = socket(AF_UNIX, SOCK_STREAM,0);
-    //TODO: add error handling?
     return;
 
 err_release_cdat:
@@ -747,6 +744,18 @@ err_address_space_free:
         address_space_destroy(&ct3d->hostvmem_as);
     }
     return;
+}
+
+// Realization for CXL Type 2 device
+// Identical to Type 3 for now, but open socket()
+static void ct2_realize(PCIDevice *pci_dev, Error **errp) {
+    ct3_realize(pci_dev, errp);
+    CXLAccelDev* ct2d = CXL_ACCEL(pci_dev);
+    ct2d->sockfd = -1;
+    ct2d->sockfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (ct2d->sockfd < 0) {
+        error_setg(errp, "cxl-accel: Failed to open socket");
+    }
 }
 
 static void ct3_exit(PCIDevice *pci_dev)
@@ -883,11 +892,11 @@ static void ct3d_reset(DeviceState *dev)
 
 static Property cxl_accel_props[] = {
     DEFINE_PROP_STRING("socket-path",
-                       CXLType3Dev,
+                       CXLAccelDev,
                        socket_path),
 
     DEFINE_PROP_STRING("socket-role",
-                       CXLType3Dev,
+                       CXLAccelDev,
                        socket_role_str),
 
     DEFINE_PROP_END_OF_LIST(),
@@ -1549,31 +1558,28 @@ static void accel_reset(DeviceState *dev)
 
 /* Socket Listen Helper Function */
 
-static int cxl_accel_socket_listen(CXLType3Dev *ct3d)
+static int cxl_accel_socket_listen(CXLAccelDev *ct2d)
 {
-    ct3d->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    ct2d->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
 
-    if (ct3d->listen_fd < 0) {
+    if (ct2d->listen_fd < 0) {
         return -errno;
     }
 
-    memset(&ct3d->addr, 0, sizeof(ct3d->addr));
+    memset(&ct2d->addr, 0, sizeof(ct2d->addr));
 
-    ct3d->addr.sun_family = AF_UNIX;
+    ct2d->addr.sun_family = AF_UNIX,
+    strncpy(ct2d->addr.sun_path, ct2d->socket_path, sizeof(ct2d->addr.sun_path)-1);
 
-    strncpy(ct3d->addr.sun_path,
-            ct3d->socket_path,
-            sizeof(ct3d->addr.sun_path) - 1);
+    unlink(ct2d->socket_path);
 
-    unlink(ct3d->socket_path);
-
-    if (bind(ct3d->listen_fd,
-             (struct sockaddr *)&ct3d->addr,
-             sizeof(ct3d->addr)) < 0) {
+    if (bind(ct2d->listen_fd,
+             (struct sockaddr *)&ct2d->addr,
+             sizeof(ct2d->addr)) < 0) {
         return -errno;
     }
 
-    if (listen(ct3d->listen_fd, 1) < 0) {
+    if (listen(ct2d->listen_fd, 1) < 0) {
         return -errno;
     }
 
@@ -1583,25 +1589,25 @@ static int cxl_accel_socket_listen(CXLType3Dev *ct3d)
 
 /* Socket Client Connect Helper */
 
-static int cxl_accel_socket_connect(CXLType3Dev *ct3d)
+static int cxl_accel_socket_connect(CXLAccelDev *ct2d)
 {
-    ct3d->sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    ct2d->sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
 
-    if (ct3d->sockfd < 0) {
+    if (ct2d->sockfd < 0) {
         return -errno;
     }
 
-    memset(&ct3d->addr, 0, sizeof(ct3d->addr));
+    memset(&ct2d->addr, 0, sizeof(ct2d->addr));
 
-    ct3d->addr.sun_family = AF_UNIX;
+    ct2d->addr.sun_family = AF_UNIX;
 
-    strncpy(ct3d->addr.sun_path,
-            ct3d->socket_path,
-            sizeof(ct3d->addr.sun_path) - 1);
+    strncpy(ct2d->addr.sun_path,
+            ct2d->socket_path,
+            sizeof(ct2d->addr.sun_path) - 1);
 
-    if (connect(ct3d->sockfd,
-                (struct sockaddr *)&ct3d->addr,
-                sizeof(ct3d->addr)) < 0) {
+    if (connect(ct2d->sockfd,
+                (struct sockaddr *)&ct2d->addr,
+                sizeof(ct2d->addr)) < 0) {
         return -errno;
     }
 
@@ -1613,18 +1619,19 @@ static int cxl_accel_socket_connect(CXLType3Dev *ct3d)
 
 static void cxl_accel_receive(void *opaque)
 {
-    CXLType3Dev *ct3d = opaque;
+    CXLAccelDev *ct2d = opaque;
 
     char buffer[256];
-
-    int ret = recv(ct3d->sockfd,
+    // TODO: Use packet format for socket_demo
+    // Also make this asynchronous
+    int ret = recv(ct2d->sockfd,
                    buffer,
                    sizeof(buffer) - 1,
                    0);
 
     if (ret <= 0) {
-        close(ct3d->sockfd);
-        ct3d->sockfd = -1;
+        close(ct2d->sockfd);
+        ct2d->sockfd = -1;
         return;
     }
 
@@ -1638,22 +1645,22 @@ static void cxl_accel_receive(void *opaque)
 
 static void cxl_accel_accept(void *opaque)
 {
-    CXLType3Dev *ct3d = opaque;
+    CXLAccelDev *ct2d = opaque;
 
     int fd;
 
-    fd = accept(ct3d->listen_fd, NULL, NULL);
+    fd = accept(ct2d->listen_fd, NULL, NULL);
 
     if (fd < 0) {
         return;
     }
 
-    ct3d->sockfd = fd;
+    ct2d->sockfd = fd;
 
     /*
      * Only need one peer connection.
      */
-    qemu_set_fd_handler(ct3d->listen_fd,
+    qemu_set_fd_handler(ct2d->listen_fd,
                         NULL,
                         NULL,
                         NULL);
@@ -1661,20 +1668,20 @@ static void cxl_accel_accept(void *opaque)
     /*
      * Watch incoming messages.
      */
-    qemu_set_fd_handler(ct3d->sockfd,
+    qemu_set_fd_handler(ct2d->sockfd,
                         cxl_accel_receive,
                         NULL,
-                        ct3d);
+                        ct2d);
 }
 
 
 /* Test Send Function */
 
-static void cxl_accel_send_test(CXLType3Dev *ct3d)
+static void cxl_accel_send_test(const CXLAccelDev *ct2d)
 {
     char msg[] = "hello from accelerator";
 
-    send(ct3d->sockfd,
+    send(ct2d->sockfd,
          msg,
          sizeof(msg),
          0);
@@ -1686,40 +1693,36 @@ static void cxl_accel_send_test(CXLType3Dev *ct3d)
 static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 {
     int ret;
-
-    /*
-     * Run normal Type 3 initialization first.
-     */
-    ct3_realize(pdev, errp);
+    ct2_realize(pdev, errp);
 
     if (*errp) {
         return;
     }
 
-    CXLType3Dev *ct3d = CXL_TYPE3(pdev);
+    CXLAccelDev *ct2d = CXL_ACCEL(pdev);
 
-    if (!ct3d->socket_path) {
+    if (!ct2d->socket_path) {
         error_setg(errp,
                    "cxl-accel requires socket-path");
         return;
     }
 
-    if (strcmp(ct3d->socket_role_str, "device") == 0) {
-        ct3d->socket_role = CXL_ACCEL_SOCKET_ROLE_DEVICE;
+    if (strcmp(ct2d->socket_role_str, "device") == 0) {
+        ct2d->socket_role = CXL_ACCEL_SOCKET_ROLE_DEVICE;
     }
-    else if (strcmp(ct3d->socket_role_str, "host") == 0) {
-        ct3d->socket_role = CXL_ACCEL_SOCKET_ROLE_HOST;
+    else if (strcmp(ct2d->socket_role_str, "host") == 0) {
+        ct2d->socket_role = CXL_ACCEL_SOCKET_ROLE_HOST;
     }
     else {
         error_setg(errp, 
         "cxl-accel unknown socket role %s, must be device or host",
-        ct3d->socket_role_str);
+        ct2d->socket_role_str);
     }
 
 
-    if (ct3d->socket_role == CXL_ACCEL_SOCKET_ROLE_HOST) {
+    if (ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_HOST) {
 
-        ret = cxl_accel_socket_listen(ct3d);
+        ret = cxl_accel_socket_listen(ct2d);
 
         if (ret < 0) {
             error_setg(errp,
@@ -1728,14 +1731,14 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
         }
 
 
-        qemu_set_fd_handler(ct3d->listen_fd,
+        qemu_set_fd_handler(ct2d->listen_fd,
                             cxl_accel_accept,
                             NULL,
-                            ct3d);
+                            ct2d);
 
     } else {
 
-        ret = cxl_accel_socket_connect(ct3d);
+        ret = cxl_accel_socket_connect(ct2d);
 
         if (ret < 0) {
             error_setg(errp,
@@ -1743,12 +1746,12 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
             return;
         }
 
-        cxl_accel_send_test(ct3d);
+        cxl_accel_send_test(ct2d);
 
-        qemu_set_fd_handler(ct3d->sockfd,
+        qemu_set_fd_handler(ct2d->sockfd,
                             cxl_accel_receive,
                             NULL,
-                            ct3d);
+                            ct2d);
     }
 }
 

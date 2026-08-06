@@ -357,13 +357,6 @@ struct CXLType3Dev {
     bool poison_list_overflowed;
     uint64_t poison_list_overflow_ts;
 
-    /* Socket Fields */
-    int listen_fd;
-    int sockfd;
-    struct sockaddr_un addr;
-    char *socket_path;
-    char *socket_role_str;
-    CXLAccelSocketRole socket_role;
 };
 
 #define TYPE_CXL_TYPE3 "cxl-type3"
@@ -389,6 +382,14 @@ struct CXLType3Class {
 struct CXLAccelDev {
     /* Private: Must be first */
     CXLType3Dev parent_obj;
+
+    /* Socket Fields */
+    int listen_fd;
+    int sockfd;
+    struct sockaddr_un addr;
+    char *socket_path;
+    char *socket_role_str;
+    CXLAccelSocketRole socket_role;
 };
 
 struct CXLAccelClass {
