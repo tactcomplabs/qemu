@@ -379,17 +379,64 @@ struct CXLType3Class {
 /*
  * Accel devices are a type3 device but with additional functionality.
  */
+
+/* Dimensions for headers and payloads */
+#define CXL_ACCEL_SOCKET_HDR_SIZE 8
+#define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) // 64 KB
+#define CXL_ACCEL_SOCKET_MAX_FRAME_SIZE \
+    (CXL_ACCEL_SOCKET_HDR_SIZE + CXL_ACCEL_SOCKET_MAX_PAYLOAD)
+
+/*
+* Fixed 8-byte wire header. Always transmitted first.
+* Followed immediately by `payload_len` bytes of cache line data.
+*
+* Field validity by opcode:
+*   opcode      — always valid
+*   tag         — always valid (echoed in COMPLETION to match request)
+*   line_idx    — always valid (echoed in COMPLETION)
+*   status      — valid only in COMPLETION; set to 0x00 in requests
+*   payload_len — always valid; always 0 or CACHE_LINE_SIZE
+*/
+struct cxl_accel_msg_hdr {
+    uint8_t  opcode;        /* OP_READ / OP_WRITE / OP_COMPLETION         */
+    uint8_t  tag;           /* request tag, echoed in completion [0-255]  */
+    uint8_t  line_idx;      /* cache line index                           */
+    uint8_t  status;        /* STATUS_OK / STATUS_ERR_* (completion only) */
+    uint32_t payload_len;   /* 0 or CXL_ACCEL_MAX_PAYLOAD                 */
+} __attribute__((packed)) cxl_accel_msg_hdr; 
+
+struct cxl_accel_msg {
+    struct cxl_accel_msg_hdr hdr;
+    uint8_t               data[CXL_ACCEL_SOCKET_MAX_PAYLOAD];  /* valid iff hdr.payload_len > 0 */
+} cxl_accel_msg;
+
+/* Opcodes */
+#define OP_READ        0x00
+#define OP_WRITE       0x01
+#define OP_COMPLETION  0x02
+
+/* Status codes for OP_COMPLETION */
+#define STATUS_OK      0x00
+#define STATUS_ERR_OOB 0x01   /* line_idx out of bounds */
+#define STATUS_ERR_IO  0x02   /* internal device error  */
+
 struct CXLAccelDev {
     /* Private: Must be first */
     CXLType3Dev parent_obj;
 
-    /* Socket Fields */
     int listen_fd;
     int sockfd;
     struct sockaddr_un addr;
     char *socket_path;
     char *socket_role_str;
     CXLAccelSocketRole socket_role;
+    bool peer_connected;
+    bool connect_pending;
+    size_t rx_len;
+    uint8_t rx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+    size_t tx_len;
+    size_t tx_pos;
+    uint8_t tx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
 };
 
 struct CXLAccelClass {
