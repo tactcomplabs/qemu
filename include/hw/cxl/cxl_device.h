@@ -441,6 +441,10 @@ struct CXLAccelDev {
     size_t tx_len;
     size_t tx_pos;
     uint8_t tx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+
+    /* Device-role reconnect state; stays NULL/0 for the host role */
+    QEMUTimer *reconnect_timer;
+    unsigned int reconnect_attempts;
 };
 
 #define TYPE_CXL_ACCEL "cxl-accel"

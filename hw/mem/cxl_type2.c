@@ -12,6 +12,7 @@
 #include "qemu/pmem.h"
 #include "qemu/range.h"
 #include "qemu/rcu.h"
+#include "qemu/timer.h"
 #include "sysemu/hostmem.h"
 #include "sysemu/numa.h"
 #include "hw/cxl/cxl.h"
@@ -277,14 +278,28 @@ static const QemuUUID memory_module_uuid = {
 #define CXL_DRAM_VALID_COLUMN          BIT(6)
 #define CXL_DRAM_VALID_CORRECTION_MASK BIT(7)
 
+/* Fixed retry interval for device-side reconnect; no backoff, no cap */
+#define CXL_ACCEL_RECONNECT_INTERVAL_MS 500
+/* Throttle "still trying to reconnect" warnings to roughly every 10s */
+#define CXL_ACCEL_RECONNECT_WARN_EVERY 20
+
 /* Define prototypes up front to avoid dependency hell */
 static void cxl_accel_rearm_socket(CXLAccelDev *ct2d);
-static void cxl_accel_close_peer(CXLAccelDev *ct2d);
+static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool reconnect);
 static void cxl_accel_read_cb(void *opaque);
 static void cxl_accel_write_cb(void *opaque);
 static void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len);
 static void cxl_accel_transport_reset(CXLAccelDev *ct2d);
+static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d);
+static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp);
+static void cxl_accel_reconnect_timer_cb(void *opaque);
 
+/*
+ * @brief Set up fd handlers after socket is successfully opened
+ * This registers each fd with the same AIOContext owned by the QEMU main loop
+ * NOTE: Do the callbacks fire in separate AIOThreads?
+ * If not, the main thread is blocked in aio_poll() until the callback finishes
+ */
 static void cxl_accel_rearm_socket(CXLAccelDev *ct2d)
 {
     if (ct2d->sockfd < 0) {
@@ -302,7 +317,14 @@ static void cxl_accel_rearm_socket(CXLAccelDev *ct2d)
     }
 }
 
-static void cxl_accel_close_peer(CXLAccelDev *ct2d)
+/*
+ * @brief Close socket resources after error, peer closure, or teardown
+ * @param should_reconnect: whether to schedule a device-side reconnect attempt
+ * after tearing down state. Must be false when called from teardown paths
+ * (cxl_accel_cleanup_socket_state), since re-arming a timer on an object
+ * that's being destroyed would be a use-after-free risk.
+ */
+static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
 {
     if (ct2d->sockfd >= 0) {
         qemu_set_fd_handler(ct2d->sockfd, NULL, NULL, NULL);
@@ -315,6 +337,10 @@ static void cxl_accel_close_peer(CXLAccelDev *ct2d)
     ct2d->rx_len = 0;
     ct2d->tx_len = 0;
     ct2d->tx_pos = 0;
+
+    if (should_reconnect && ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
+        cxl_accel_arm_reconnect_timer(ct2d);
+    }
 }
 
 /* Validate received message header and prepare full frame */
@@ -526,7 +552,7 @@ static void cxl_accel_read_cb(void *opaque)
 
         /* Received entire transmission and buffer is full */
         if (ct2d->rx_len == sizeof(ct2d->rx_buf)) {
-            cxl_accel_close_peer(ct2d);
+            cxl_accel_close_peer(ct2d, true);
             return;
         }
 
@@ -538,7 +564,7 @@ static void cxl_accel_read_cb(void *opaque)
 
         /* Connection closed by peer */
         if (ret == 0) {
-            cxl_accel_close_peer(ct2d);
+            cxl_accel_close_peer(ct2d, true);
             return;
         }
 
@@ -550,7 +576,7 @@ static void cxl_accel_read_cb(void *opaque)
                 break;
             }
             /* Some other error occurred, close connection */
-            cxl_accel_close_peer(ct2d);
+            cxl_accel_close_peer(ct2d, true);
             return;
         }
 
@@ -568,7 +594,7 @@ static void cxl_accel_read_cb(void *opaque)
 
             /* Reading the message will always cause buffer overflow, abort */
             if (frame_len > sizeof(ct2d->rx_buf)) {
-                cxl_accel_close_peer(ct2d);
+                cxl_accel_close_peer(ct2d, true);
                 return;
             }
 
@@ -589,7 +615,7 @@ static void cxl_accel_read_cb(void *opaque)
             /* Exceute the operation and queue completion packet */
             if (!cxl_accel_handle_frame(ct2d, &hdr,
                                         ct2d->rx_buf + sizeof(hdr))) {
-                cxl_accel_close_peer(ct2d);
+                cxl_accel_close_peer(ct2d, true);
                 return;
             }
 
@@ -621,7 +647,7 @@ static void cxl_accel_write_cb(void *opaque)
         if (getsockopt(ct2d->sockfd, SOL_SOCKET, SO_ERROR, &so_error, &len) <
                 0 ||
             so_error != 0) {
-            cxl_accel_close_peer(ct2d);
+            cxl_accel_close_peer(ct2d, true);
             return;
         }
 
@@ -649,13 +675,13 @@ static void cxl_accel_write_cb(void *opaque)
             return;
         }
         /* Hit some other error, close connection */
-        cxl_accel_close_peer(ct2d);
+        cxl_accel_close_peer(ct2d, true);
         return;
     }
 
     /* Connection closed by peer, close our socket */
     if (ret == 0) {
-        cxl_accel_close_peer(ct2d);
+        cxl_accel_close_peer(ct2d, true);
         return;
     }
 
@@ -758,7 +784,11 @@ static int cxl_accel_socket_connect(CXLAccelDev *ct2d)
             return 0;
         }
 
-        return -errno;
+        /* No connection made, return errno to caller for retry */
+        int saved_errno = errno;
+        close(ct2d->sockfd);
+        ct2d->sockfd = -1;
+        return -saved_errno;
     }
 
     ct2d->connect_pending = false;
@@ -779,14 +809,22 @@ static void cxl_accel_accept(void *opaque)
         return;
     }
 
+    if (ct2d->sockfd >= 0) {
+        /*
+         * Already have a live peer; reject the new connection rather than
+         * clobbering in-flight state. listen_fd's handler is left installed
+         * so the next connection (once the current peer disconnects, which
+         * resets sockfd to -1 via cxl_accel_close_peer) is accepted normally.
+         */
+        close(fd);
+        return;
+    }
+
     qemu_socket_set_nonblock(fd);
     ct2d->sockfd = fd;
     ct2d->peer_connected = true;
     ct2d->connect_pending = false;
     qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
-
-    /* Only need one peer connection. */
-    qemu_set_fd_handler(ct2d->listen_fd, NULL, NULL, NULL);
 }
 
 static bool cxl_accel_set_role(CXLAccelDev *ct2d, Error **errp)
@@ -811,9 +849,81 @@ static bool cxl_accel_set_role(CXLAccelDev *ct2d, Error **errp)
     return false;
 }
 
+/*
+ * Errors that plausibly mean "the peer process hasn't started/isn't
+ * listening yet" rather than a real configuration problem.
+ */
+static bool cxl_accel_connect_err_is_retryable(int err)
+{
+    switch (err) {
+    case ECONNREFUSED: /* nothing bound+listening on the path yet */
+    case ENOENT:       /* socket file doesn't exist yet */
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d)
+{
+    timer_mod(ct2d->reconnect_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                                         CXL_ACCEL_RECONNECT_INTERVAL_MS);
+}
+
+/*
+ * Attempt one connect(). On success, arms the read/write fd handlers. On a
+ * retryable failure, logs (throttled) and arms the reconnect timer, leaving
+ * errp untouched. On a fatal failure, sets *errp.
+ */
+static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp)
+{
+    int ret = cxl_accel_socket_connect(ct2d);
+
+    if (ret == 0) { /* success */
+        ct2d->reconnect_attempts = 0;
+        cxl_accel_rearm_socket(ct2d);
+        return;
+    }
+
+    if (cxl_accel_connect_err_is_retryable(-ret)) {
+        if (ct2d->reconnect_attempts % CXL_ACCEL_RECONNECT_WARN_EVERY == 0) {
+            warn_report("cxl-accel: peer not reachable at '%s' (%s), retrying",
+                        ct2d->socket_path, strerror(-ret));
+        }
+        ct2d->reconnect_attempts++;
+        cxl_accel_arm_reconnect_timer(ct2d);
+        return;
+    }
+
+    error_setg(errp, "cxl-accel: failed to connect to '%s': %s",
+               ct2d->socket_path, strerror(-ret));
+}
+
+static void cxl_accel_reconnect_timer_cb(void *opaque)
+{
+    CXLAccelDev *ct2d = opaque;
+    Error *local_err = NULL;
+
+    cxl_accel_device_try_connect(ct2d, &local_err);
+    if (local_err) {
+        /*
+         * Fatal misconfiguration discovered after realize() already
+         * returned success; nothing to propagate it to, so log and give up
+         * (no re-arm) rather than crashing the VM.
+         */
+        error_report_err(local_err);
+    }
+}
+
 static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
 {
-    cxl_accel_close_peer(ct2d);
+    /* Teardown: never schedule a reconnect on an object being destroyed */
+    cxl_accel_close_peer(ct2d, false);
+
+    if (ct2d->reconnect_timer) {
+        timer_free(ct2d->reconnect_timer);
+        ct2d->reconnect_timer = NULL;
+    }
 
     if (ct2d->listen_fd >= 0) {
         qemu_set_fd_handler(ct2d->listen_fd, NULL, NULL, NULL);
@@ -849,12 +959,20 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ct2d->rx_len = 0;
     ct2d->tx_len = 0;
     ct2d->tx_pos = 0;
+    ct2d->reconnect_timer = NULL;
+    ct2d->reconnect_attempts = 0;
 
     if (!cxl_accel_set_role(ct2d, errp)) {
         cxl_accel_cleanup_socket_state(ct2d);
         return;
     }
 
+    /*
+     * Set up the initial connection between device and host
+     * Host acts as the server (e.g. bind(), accept()) and device the client
+     * (e.g. connect()) This can be done WLOG, since communication is
+     * full-duplex after the initial connection is established
+     */
     if (ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_HOST) {
 
         ret = cxl_accel_socket_listen(ct2d);
@@ -869,18 +987,21 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 
     } else {
 
-        ret = cxl_accel_socket_connect(ct2d);
+        ct2d->reconnect_timer = timer_new_ms(
+            QEMU_CLOCK_REALTIME, cxl_accel_reconnect_timer_cb, ct2d);
 
-        if (ret < 0) {
-            error_setg(errp, "failed to connect accelerator socket");
+        /*
+         * The peer's host-side listener may not be up yet, even if host and
+         * device VMs launch concurrently. A retryable failure here is not
+         * fatal: cxl_accel_device_try_connect() arms the reconnect timer
+         * instead of setting errp, so realize() still succeeds and the
+         * transport comes up in the background once the peer is reachable.
+         */
+        cxl_accel_device_try_connect(ct2d, errp);
+
+        if (*errp) {
             cxl_accel_cleanup_socket_state(ct2d);
             return;
-        }
-
-        if (ct2d->connect_pending) {
-            qemu_set_fd_handler(ct2d->sockfd, NULL, cxl_accel_write_cb, ct2d);
-        } else {
-            qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
         }
     }
 }
