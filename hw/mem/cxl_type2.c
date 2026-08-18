@@ -961,6 +961,14 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ct2d->tx_pos = 0;
     ct2d->reconnect_timer = NULL;
     ct2d->reconnect_attempts = 0;
+    /*
+     * QOM zero-initializes new objects, so without this, sockfd/listen_fd
+     * default to 0, which happens to be the fd reserved for stdin. Every "is
+     * there a live socket" check relies on a negative fd indicating there's no
+     * socket
+     */
+    ct2d->sockfd = -1;
+    ct2d->listen_fd = -1;
 
     if (!cxl_accel_set_role(ct2d, errp)) {
         cxl_accel_cleanup_socket_state(ct2d);
