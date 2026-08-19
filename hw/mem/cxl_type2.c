@@ -624,8 +624,8 @@ static void cxl_accel_read_cb(void *opaque)
                 return;
             }
 
-            /* Conditional buffer overflow, try again later */
-            if (frame_len + ct2d->rx_len > sizeof(ct2d->rx_buf)) {
+            /* Whole frame hasn't arrived yet; wait for the rest */
+            if (ct2d->rx_len < frame_len) {
                 return;
             }
 
