@@ -19,6 +19,7 @@
 #include "hw/pci/msix.h"
 #include "qemu/sockets.h"
 #include "hw/cxl/cxl_device.h"
+#include "trace.h"
 
 /* Socket Headers */
 #include <sys/types.h>
@@ -505,6 +506,7 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
             return false; /* protocol error */
         }
 
+        trace_cxl_accel_frame_read(hdr->tag, hdr->line_idx);
         rsp.payload_len = CXL_ACCEL_SOCKET_MAX_PAYLOAD;
         if (!cxl_accel_read_cacheline(ct2d, hdr->line_idx,
                                       ct2d->tx_buf + sizeof(rsp))) {
@@ -518,13 +520,26 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
             return false; /* protocol error */
         }
 
+        trace_cxl_accel_frame_write(hdr->tag, hdr->line_idx);
         if (!cxl_accel_write_cacheline(ct2d, hdr->line_idx, payload)) {
             rsp.status = STATUS_ERR_IO;
         }
         break;
 
     case OP_COMPLETION:
-        /* TODO: What if payload_len > 0 (i.e. this is a read completion)? */
+        /*
+         * TODO: What if payload_len > 0 (i.e. this is a read completion)?
+         * Should put peer cache line somewhere (provide buffer in function,
+         * line in hostmem?) Can update trace functions with more informative
+         * logs, since we just print an ack of the completion for now
+         */
+        if (hdr->payload_len != 0) {
+            trace_cxl_accel_read_completion_ack(hdr->tag, hdr->line_idx,
+                                                hdr->payload_len);
+        } else {
+            trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->line_idx,
+                                                  hdr->payload_len);
+        }
         return true; /* no work needed */
 
     default:
@@ -533,6 +548,8 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
 
     /* Write the completion packet to the transmit buffer and add to queue */
     memcpy(ct2d->tx_buf, &rsp, sizeof(rsp));
+    trace_cxl_accel_completion_sent(rsp.tag, rsp.line_idx, rsp.status,
+                                    rsp.payload_len);
     cxl_accel_queue_tx(ct2d, rsp.payload_len);
     return true;
 }
@@ -552,6 +569,8 @@ static void cxl_accel_read_cb(void *opaque)
 
         /* Received entire transmission and buffer is full */
         if (ct2d->rx_len == sizeof(ct2d->rx_buf)) {
+            trace_cxl_accel_peer_disconnected(ct2d->socket_path,
+                                              "rx buffer full", true);
             cxl_accel_close_peer(ct2d, true);
             return;
         }
@@ -564,6 +583,8 @@ static void cxl_accel_read_cb(void *opaque)
 
         /* Connection closed by peer */
         if (ret == 0) {
+            trace_cxl_accel_peer_disconnected(
+                ct2d->socket_path, "peer closed connection (EOF)", true);
             cxl_accel_close_peer(ct2d, true);
             return;
         }
@@ -576,6 +597,8 @@ static void cxl_accel_read_cb(void *opaque)
                 break;
             }
             /* Some other error occurred, close connection */
+            trace_cxl_accel_peer_disconnected(ct2d->socket_path, "recv() error",
+                                              true);
             cxl_accel_close_peer(ct2d, true);
             return;
         }
@@ -594,6 +617,9 @@ static void cxl_accel_read_cb(void *opaque)
 
             /* Reading the message will always cause buffer overflow, abort */
             if (frame_len > sizeof(ct2d->rx_buf)) {
+                trace_cxl_accel_peer_disconnected(
+                    ct2d->socket_path, "frame too large for receive buffer",
+                    true);
                 cxl_accel_close_peer(ct2d, true);
                 return;
             }
@@ -615,6 +641,8 @@ static void cxl_accel_read_cb(void *opaque)
             /* Exceute the operation and queue completion packet */
             if (!cxl_accel_handle_frame(ct2d, &hdr,
                                         ct2d->rx_buf + sizeof(hdr))) {
+                trace_cxl_accel_peer_disconnected(
+                    ct2d->socket_path, "protocol error in frame", true);
                 cxl_accel_close_peer(ct2d, true);
                 return;
             }
@@ -647,12 +675,16 @@ static void cxl_accel_write_cb(void *opaque)
         if (getsockopt(ct2d->sockfd, SOL_SOCKET, SO_ERROR, &so_error, &len) <
                 0 ||
             so_error != 0) {
+            trace_cxl_accel_peer_disconnected(ct2d->socket_path,
+                                              "async connect failed", true);
             cxl_accel_close_peer(ct2d, true);
             return;
         }
 
         ct2d->connect_pending = false;
         ct2d->peer_connected = true;
+        trace_cxl_accel_peer_connected(ct2d->socket_path,
+                                       ct2d->socket_role_str);
         qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
         return;
     }
@@ -675,12 +707,16 @@ static void cxl_accel_write_cb(void *opaque)
             return;
         }
         /* Hit some other error, close connection */
+        trace_cxl_accel_peer_disconnected(ct2d->socket_path, "send() error",
+                                          true);
         cxl_accel_close_peer(ct2d, true);
         return;
     }
 
     /* Connection closed by peer, close our socket */
     if (ret == 0) {
+        trace_cxl_accel_peer_disconnected(
+            ct2d->socket_path, "peer closed connection (EOF on send)", true);
         cxl_accel_close_peer(ct2d, true);
         return;
     }
@@ -755,6 +791,7 @@ static int cxl_accel_socket_listen(CXLAccelDev *ct2d)
         return -errno;
     }
 
+    trace_cxl_accel_listen_started(ct2d->socket_path);
     return 0;
 }
 
@@ -824,6 +861,7 @@ static void cxl_accel_accept(void *opaque)
     ct2d->sockfd = fd;
     ct2d->peer_connected = true;
     ct2d->connect_pending = false;
+    trace_cxl_accel_peer_connected(ct2d->socket_path, ct2d->socket_role_str);
     qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
 }
 
@@ -855,17 +893,17 @@ static bool cxl_accel_set_role(CXLAccelDev *ct2d, Error **errp)
  */
 static bool cxl_accel_connect_err_is_retryable(int err)
 {
-    switch (err) {
-    case ECONNREFUSED: /* nothing bound+listening on the path yet */
-    case ENOENT:       /* socket file doesn't exist yet */
-        return true;
-    default:
-        return false;
-    }
+    /*
+    ECONNREFUSED = server socket hasn't run bind() and listen() yet
+    ENOENT = socket file doesn't exist yet
+    */
+    return err == ECONNREFUSED || err == ENOENT;
 }
 
 static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d)
 {
+    trace_cxl_accel_reconnect_scheduled(ct2d->socket_path,
+                                        ct2d->reconnect_attempts);
     timer_mod(ct2d->reconnect_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
                                          CXL_ACCEL_RECONNECT_INTERVAL_MS);
 }
@@ -877,10 +915,18 @@ static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d)
  */
 static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp)
 {
+    /* Throttle the trace function, so we don't pollute the logs */
+    if (ct2d->reconnect_attempts % CXL_ACCEL_RECONNECT_WARN_EVERY == 0) {
+        trace_cxl_accel_connect_attempt(ct2d->socket_path,
+                                        ct2d->reconnect_attempts);
+    }
+
     int ret = cxl_accel_socket_connect(ct2d);
 
     if (ret == 0) { /* success */
         ct2d->reconnect_attempts = 0;
+        trace_cxl_accel_peer_connected(ct2d->socket_path,
+                                       ct2d->socket_role_str);
         cxl_accel_rearm_socket(ct2d);
         return;
     }
@@ -895,6 +941,7 @@ static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp)
         return;
     }
 
+    trace_cxl_accel_connect_fatal(ct2d->socket_path, strerror(-ret));
     error_setg(errp, "cxl-accel: failed to connect to '%s': %s",
                ct2d->socket_path, strerror(-ret));
 }
@@ -918,6 +965,8 @@ static void cxl_accel_reconnect_timer_cb(void *opaque)
 static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
 {
     /* Teardown: never schedule a reconnect on an object being destroyed */
+    trace_cxl_accel_peer_disconnected(ct2d->socket_path, "device teardown",
+                                      false);
     cxl_accel_close_peer(ct2d, false);
 
     if (ct2d->reconnect_timer) {
