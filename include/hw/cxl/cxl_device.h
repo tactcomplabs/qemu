@@ -390,7 +390,7 @@ struct CXLType3Class {
     (CXL_ACCEL_SOCKET_HDR_SIZE + CXL_ACCEL_SOCKET_MAX_PAYLOAD)
 
 /*
- * Fixed 8-byte wire header. Always transmitted first.
+ * Fixed 9-byte wire header. Always transmitted first.
  * Followed immediately by `payload_len` bytes of cache line data.
  *
  * Field validity by opcode:
@@ -403,8 +403,8 @@ struct CXLType3Class {
 typedef struct cxl_accel_msg_hdr {
     uint8_t opcode;       /* OP_READ / OP_WRITE / OP_COMPLETION         */
     uint8_t tag;          /* request tag, echoed in completion [0-255]  */
-    uint8_t line_idx;     /* cache line index                           */
     uint8_t status;       /* STATUS_OK / STATUS_ERR_* (completion only) */
+    uint16_t line_idx;    /* cache line index                           */
     uint32_t payload_len; /* 0 or CXL_ACCEL_MAX_PAYLOAD                 */
 } __attribute__((packed)) cxl_accel_msg_hdr;
 

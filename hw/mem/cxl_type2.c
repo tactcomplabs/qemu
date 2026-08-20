@@ -452,7 +452,7 @@ static bool cxl_accel_line_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
 }
 
 /* Read a cache line from the current device's MMIO region */
-static bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint8_t line_idx,
+static bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
                                      uint8_t *data)
 {
     AddressSpace *as;
@@ -469,7 +469,7 @@ static bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint8_t line_idx,
 }
 
 /* Write the cache line present in data to current device's MMIO region */
-static bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint8_t line_idx,
+static bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
                                       const uint8_t *data)
 {
     AddressSpace *as;
