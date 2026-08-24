@@ -384,7 +384,7 @@ struct CXLType3Class {
  */
 
 /* Dimensions for headers and payloads */
-#define CXL_ACCEL_SOCKET_HDR_SIZE    8
+#define CXL_ACCEL_SOCKET_HDR_SIZE    9
 #define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) /* 64 KB */
 #define CXL_ACCEL_SOCKET_MAX_FRAME_SIZE                                        \
     (CXL_ACCEL_SOCKET_HDR_SIZE + CXL_ACCEL_SOCKET_MAX_PAYLOAD)
@@ -441,6 +441,14 @@ struct CXLAccelDev {
     size_t tx_len;
     size_t tx_pos;
     uint8_t tx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+
+    /*
+     * Result of the most recently processed OP_COMPLETION carrying a
+     * payload (i.e. a read completion). Set by cxl_accel_handle_frame() as a
+     * side effect of handling any such completion.
+     */
+    uint8_t last_completion_status;
+    uint64_t last_completion_first8;
 
     /* Device-role reconnect state; stays NULL/0 for the host role */
     QEMUTimer *reconnect_timer;
@@ -507,6 +515,17 @@ void cxl_assign_event_header(CXLEventRecordHdr *hdr, const QemuUUID *uuid,
 int ct3d_qmp_cxl_event_log_enc(CxlEventLog log);
 void ct3_class_init(ObjectClass *oc, void *data);
 void ct3d_registers(void);
+
+/*
+ * Function declarations for cxl_type2.c, exported so that
+ * hw/mem/cxl_type2_test.c (the cxl-accel-test QOM subclass used only by
+ * tests/qtest/cxl-type2-test.c) can drive them without duplicating logic.
+ */
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len);
+bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
+                               const uint8_t *data);
+bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
+                              uint8_t *data);
 
 MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
                            unsigned size, MemTxAttrs attrs);

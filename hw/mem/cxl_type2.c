@@ -289,7 +289,6 @@ static void cxl_accel_rearm_socket(CXLAccelDev *ct2d);
 static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool reconnect);
 static void cxl_accel_read_cb(void *opaque);
 static void cxl_accel_write_cb(void *opaque);
-static void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len);
 static void cxl_accel_transport_reset(CXLAccelDev *ct2d);
 static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d);
 static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp);
@@ -452,8 +451,8 @@ static bool cxl_accel_line_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
 }
 
 /* Read a cache line from the current device's MMIO region */
-static bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
-                                     uint8_t *data)
+bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
+                              uint8_t *data)
 {
     AddressSpace *as;
     uint64_t as_offset;
@@ -469,8 +468,8 @@ static bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
 }
 
 /* Write the cache line present in data to current device's MMIO region */
-static bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
-                                      const uint8_t *data)
+bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
+                               const uint8_t *data)
 {
     AddressSpace *as;
     uint64_t as_offset;
@@ -527,16 +526,33 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         break;
 
     case OP_COMPLETION:
-        /*
-         * TODO: What if payload_len > 0 (i.e. this is a read completion)?
-         * Should put peer cache line somewhere (provide buffer in function,
-         * line in hostmem?) Can update trace functions with more informative
-         * logs, since we just print an ack of the completion for now
-         */
         if (hdr->payload_len != 0) {
+            /*
+             * TODO: Where should the results of a read completion go?
+             * For now, write into the host's memory at the same line index
+             * We also stash the completion status and first eight bytes into
+             * the device struct This is helpful for testing purposes, to ensure
+             * that the result is what we expect TBD on whether we keep both of
+             * these behaviors in future iterations
+             */
+
+            uint64_t first8 = 0;
+
+            memcpy(&first8, payload, sizeof(first8));
+            ct2d->last_completion_status = hdr->status;
+            ct2d->last_completion_first8 = first8;
             trace_cxl_accel_read_completion_ack(hdr->tag, hdr->line_idx,
                                                 hdr->payload_len);
+            trace_cxl_accel_read_completion_data(hdr->tag, hdr->line_idx,
+                                                 hdr->status, first8);
+
+            if (!cxl_accel_write_cacheline(ct2d, hdr->line_idx, payload)) {
+                warn_report("cxl-accel: failed to store read completion for "
+                            "line %u",
+                            hdr->line_idx);
+            }
         } else {
+            /* Write completions have no payload, just log an ack */
             trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->line_idx,
                                                   hdr->payload_len);
         }
@@ -575,7 +591,7 @@ static void cxl_accel_read_cb(void *opaque)
             return;
         }
 
-        /* Read from send buffer until recv() fails */
+        /* Read from send buffer until recv() succeeds or errors out */
         do {
             ret = recv(ct2d->sockfd, ct2d->rx_buf + ct2d->rx_len,
                        sizeof(ct2d->rx_buf) - ct2d->rx_len, 0);
@@ -694,7 +710,7 @@ static void cxl_accel_write_cb(void *opaque)
         return;
     }
 
-    /* Write data until send() fails  */
+    /* Write data until send() succeeds or errors out  */
     do {
         ret = send(ct2d->sockfd, ct2d->tx_buf + ct2d->tx_pos,
                    ct2d->tx_len - ct2d->tx_pos, MSG_NOSIGNAL);
@@ -730,7 +746,7 @@ static void cxl_accel_write_cb(void *opaque)
 }
 
 /* Add frame to the transmit queue */
-static void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len)
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len)
 {
     assert(payload_len <=
            CXL_ACCEL_SOCKET_MAX_PAYLOAD); /* no buffer overflow */
@@ -890,13 +906,11 @@ static bool cxl_accel_set_role(CXLAccelDev *ct2d, Error **errp)
 /*
  * Errors that plausibly mean "the peer process hasn't started/isn't
  * listening yet" rather than a real configuration problem.
+ * ECONNREFUSED = server socket hasn't run bind() and listen() yet
+ * ENOENT = socket file doesn't exist yet
  */
 static bool cxl_accel_connect_err_is_retryable(int err)
 {
-    /*
-    ECONNREFUSED = server socket hasn't run bind() and listen() yet
-    ENOENT = socket file doesn't exist yet
-    */
     return err == ECONNREFUSED || err == ENOENT;
 }
 
@@ -997,7 +1011,6 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     }
 
     CXLAccelDev *ct2d = CXL_ACCEL(pdev);
-
     if (!ct2d->socket_path) {
         error_setg(errp, "cxl-accel requires socket-path");
         return;
