@@ -10,18 +10,14 @@
 #ifndef CXL_DEVICE_H
 #define CXL_DEVICE_H
 
-#include "hw/cxl/cxl_component.h"
-#include "hw/pci/pci_device.h"
-#include "hw/register.h"
-#include "hw/cxl/cxl_events.h"
-#include "hw/cxl/cxl.h"
-#include "qapi/qapi-commands-cxl.h"
-
-/* Socket Headers */
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <errno.h>
 #include <unistd.h>
+
+#include "hw/cxl/cxl_component.h"
+#include "hw/cxl/cxl_events.h"
+#include "hw/pci/pci_device.h"
+#include "qapi/qapi-commands-cxl.h"
 
 /*
  * The following is how a CXL device's Memory Device registers are laid out.

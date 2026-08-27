@@ -1,32 +1,20 @@
 #include "qemu/osdep.h"
-#include "qemu/units.h"
-#include "qemu/error-report.h"
-#include "qapi/qapi-commands-cxl.h"
-#include "hw/mem/memory-device.h"
-#include "hw/mem/pc-dimm.h"
-#include "hw/pci/pci.h"
-#include "hw/qdev-properties.h"
-#include "qapi/error.h"
-#include "qemu/log.h"
-#include "qemu/module.h"
-#include "qemu/pmem.h"
-#include "qemu/range.h"
-#include "qemu/rcu.h"
-#include "qemu/timer.h"
-#include "sysemu/hostmem.h"
-#include "sysemu/numa.h"
-#include "hw/cxl/cxl.h"
-#include "hw/pci/msix.h"
-#include "qemu/sockets.h"
-#include "hw/cxl/cxl_device.h"
-#include "trace.h"
 
-/* Socket Headers */
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
 #include <errno.h>
+#include <sys/types.h>
+
+#include "hw/cxl/cxl.h"
+#include "hw/cxl/cxl_device.h"
+#include "hw/pci/pci.h"
+#include "hw/pci/msix.h"
+#include "hw/qdev-properties.h"
+#include "sysemu/hostmem.h"
+#include "trace.h"
+#include "qapi/error.h"
+#include "qemu/module.h"
+#include "qemu/error-report.h"
+#include "qemu/sockets.h"
+#include "qemu/timer.h"
 
 #define DWORD_BYTE 4
 
@@ -40,25 +28,6 @@ enum {
     CT3_CDAT_DSEMTS,
     CT3_CDAT_NUM_ENTRIES
 };
-
-static int ct2_build_cdat_entries_for_mr(CDATSubHeader **cdat_table,
-                                         int dsmad_handle, MemoryRegion *mr,
-                                         bool is_pmem, uint64_t dpa_base)
-{
-    return ct3_build_cdat_entries_for_mr(cdat_table, dsmad_handle, mr, is_pmem,
-                                         dpa_base);
-}
-
-static int ct2_build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
-{
-    CXLAccelDev *ct2d = priv;
-    return ct3_build_cdat_table(cdat_table, &ct2d->parent_obj);
-}
-
-static void ct2_free_cdat_table(CDATSubHeader **cdat_table, int num, void *priv)
-{
-    ct3_free_cdat_table(cdat_table, num, priv);
-}
 
 static bool cxl_doe_cdat_rsp(DOECap *doe_cap)
 {
@@ -130,11 +99,6 @@ static void ct2d_config_write(PCIDevice *pci_dev, uint32_t addr, uint32_t val,
  */
 #define UI64_NULL (~(0ULL))
 
-/*
- * Copied from cxl_type3.c
- * Must be static, since we link against another file that has
- * a function under the same name
- */
 static void build_dvsecs(CXLAccelDev *ct2d)
 {
     CXLType3Dev *parent = &ct2d->parent_obj;
@@ -164,7 +128,7 @@ static void build_dvsecs(CXLAccelDev *ct2d)
     }
 
     dvsec = (uint8_t *)&(CXLDVSECDevice){
-        .cap = 0x1e,
+        .cap = 0x1f, /* cxl.cache | cxl.io | cxl.mem */
         .ctrl = 0x2,
         .status2 = 0x2,
         .range1_size_hi = range1_size_hi,
@@ -177,7 +141,7 @@ static void build_dvsecs(CXLAccelDev *ct2d)
         .range2_base_lo = range2_base_lo,
     };
     cxl_component_create_dvsec(
-        cxl_cstate, CXL2_TYPE3_DEVICE, PCIE_CXL_DEVICE_DVSEC_LENGTH,
+        cxl_cstate, CXL3_TYPE2_DEVICE, PCIE_CXL_DEVICE_DVSEC_LENGTH,
         PCIE_CXL_DEVICE_DVSEC, PCIE_CXL2_DEVICE_DVSEC_REVID, dvsec);
 
     dvsec = (uint8_t *)&(CXLDVSECRegisterLocator){
@@ -187,14 +151,14 @@ static void build_dvsecs(CXLAccelDev *ct2d)
         .reg1_base_lo = RBI_CXL_DEVICE_REG | CXL_DEVICE_REG_BAR_IDX,
         .reg1_base_hi = 0,
     };
-    cxl_component_create_dvsec(cxl_cstate, CXL2_TYPE3_DEVICE,
+    cxl_component_create_dvsec(cxl_cstate, CXL3_TYPE2_DEVICE,
                                REG_LOC_DVSEC_LENGTH, REG_LOC_DVSEC,
                                REG_LOC_DVSEC_REVID, dvsec);
     dvsec = (uint8_t *)&(CXLDVSECDeviceGPF){
         .phase2_duration = 0x603, /* 3 seconds */
         .phase2_power = 0x33,     /* 0x33 miliwatts */
     };
-    cxl_component_create_dvsec(cxl_cstate, CXL2_TYPE3_DEVICE,
+    cxl_component_create_dvsec(cxl_cstate, CXL3_TYPE2_DEVICE,
                                GPF_DEVICE_DVSEC_LENGTH, GPF_DEVICE_DVSEC,
                                GPF_DEVICE_DVSEC_REVID, dvsec);
 
@@ -205,14 +169,8 @@ static void build_dvsecs(CXLAccelDev *ct2d)
         .rcvd_mod_ts_data_phase1 = 0xef, /* WTF? */
     };
     cxl_component_create_dvsec(
-        cxl_cstate, CXL2_TYPE3_DEVICE, PCIE_FLEXBUS_PORT_DVSEC_LENGTH_2_0,
+        cxl_cstate, CXL3_TYPE2_DEVICE, PCIE_FLEXBUS_PORT_DVSEC_LENGTH_2_0,
         PCIE_FLEXBUS_PORT_DVSEC, PCIE_FLEXBUS_PORT_DVSEC_REVID_2_0, dvsec);
-}
-
-static void ct2d_reg_write(void *opaque, hwaddr offset, uint64_t value,
-                           unsigned size)
-{
-    ct3d_reg_write(opaque, offset, value, size);
 }
 
 static DOEProtocol doe_cdat_prot[] = {
@@ -249,21 +207,6 @@ static bool ct2d_set_cacheline(CXLAccelDev *ct2d, uint64_t dpa_offset,
 {
     return set_cacheline(&ct2d->parent_obj, dpa_offset, data);
 }
-
-static const QemuUUID gen_media_uuid = {
-    .data = UUID(0xfbcd0a77, 0xc260, 0x417f, 0x85, 0xa9, 0x08, 0x8b, 0x16, 0x21,
-                 0xeb, 0xa6),
-};
-
-static const QemuUUID dram_uuid = {
-    .data = UUID(0x601dcbb3, 0x9c06, 0x4eab, 0xb8, 0xaf, 0x4e, 0x9b, 0xfb, 0x5c,
-                 0x96, 0x24),
-};
-
-static const QemuUUID memory_module_uuid = {
-    .data = UUID(0xfe927475, 0xdd59, 0x4339, 0xa5, 0x86, 0x79, 0xba, 0xb1, 0x13,
-                 0xb7, 0x74),
-};
 
 #define CXL_GMER_VALID_CHANNEL   BIT(0)
 #define CXL_GMER_VALID_RANK      BIT(1)
@@ -999,18 +942,88 @@ static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
     }
 }
 
-/* Device realization for cxl_accel device */
-/* Same as Type 3, but set up sockets for simulation */
+/*
+ * Device realization for cxl_accel
+ * The majority of the body is copied from ct3_realize()
+ * Opt for inline over a function call so that we can use the type 2
+ * build_dvsecs(), which sets different capability registers than type 3
+ */
 static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 {
-    int ret;
-    ct3_realize(pdev, errp);
+    CXLAccelDev *ct2d = CXL_ACCEL(pdev);
 
-    if (*errp) {
+    /* begin ct3_realize() */
+    CXLType3Dev *ct3d = &ct2d->parent_obj;
+    CXLComponentState *cxl_cstate = &ct3d->cxl_cstate;
+    ComponentRegisters *regs = &cxl_cstate->crb;
+    MemoryRegion *mr = &regs->component_registers;
+    uint8_t *pci_conf = pdev->config;
+    unsigned short msix_num = 6;
+    int i, rc, ret;
+
+    QTAILQ_INIT(&ct3d->error_list);
+
+    if (!cxl_setup_memory(ct3d, errp)) {
         return;
     }
 
-    CXLAccelDev *ct2d = CXL_ACCEL(pdev);
+    pci_config_set_prog_interface(pci_conf, 0x10);
+
+    pcie_endpoint_cap_init(pdev, 0x80);
+    if (ct3d->sn != UI64_NULL) {
+        pcie_dev_ser_num_init(pdev, 0x100, ct3d->sn);
+        cxl_cstate->dvsec_offset = 0x100 + 0x0c;
+    } else {
+        cxl_cstate->dvsec_offset = 0x100;
+    }
+
+    ct3d->cxl_cstate.pdev = pdev;
+    build_dvsecs(ct2d);
+
+    regs->special_ops = g_new0(MemoryRegionOps, 1);
+    regs->special_ops->write = ct3d_reg_write;
+
+    cxl_component_register_block_init(OBJECT(pdev), cxl_cstate, TYPE_CXL_TYPE3);
+
+    pci_register_bar(
+        pdev, CXL_COMPONENT_REG_BAR_IDX,
+        PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, mr);
+
+    cxl_device_register_block_init(OBJECT(pdev), &ct3d->cxl_dstate);
+    pci_register_bar(pdev, CXL_DEVICE_REG_BAR_IDX,
+                     PCI_BASE_ADDRESS_SPACE_MEMORY |
+                         PCI_BASE_ADDRESS_MEM_TYPE_64,
+                     &ct3d->cxl_dstate.device_registers);
+
+    /* MSI(-X) Initailization */
+    rc = msix_init_exclusive_bar(pdev, msix_num, 4, NULL);
+    if (rc) {
+        goto err_address_space_free;
+    }
+    for (i = 0; i < msix_num; i++) {
+        msix_vector_use(pdev, i);
+    }
+
+    /* DOE Initailization */
+    pcie_doe_init(pdev, &ct3d->doe_cdat, 0x190, doe_cdat_prot, true, 0);
+
+    cxl_cstate->cdat.build_cdat_table = ct3_build_cdat_table;
+    cxl_cstate->cdat.free_cdat_table = ct3_free_cdat_table;
+    cxl_cstate->cdat.private = ct3d;
+    cxl_doe_cdat_init(cxl_cstate, errp);
+    if (*errp) {
+        goto err_free_special_ops;
+    }
+
+    pcie_cap_deverr_init(pdev);
+    /* Leave a bit of room for expansion */
+    rc = pcie_aer_init(pdev, PCI_ERR_VER, 0x200, PCI_ERR_SIZEOF, NULL);
+    if (rc) {
+        goto err_release_cdat;
+    }
+    cxl_event_init(&ct3d->cxl_dstate, 2);
+    /* end ct3_realize() */
+
     if (!ct2d->socket_path) {
         error_setg(errp, "cxl-accel requires socket-path");
         return;
@@ -1073,6 +1086,20 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
             cxl_accel_cleanup_socket_state(ct2d);
             return;
         }
+    }
+
+    return;
+
+err_release_cdat:
+    cxl_doe_cdat_release(cxl_cstate);
+err_free_special_ops:
+    g_free(regs->special_ops);
+err_address_space_free:
+    if (ct3d->hostpmem) {
+        address_space_destroy(&ct3d->hostpmem_as);
+    }
+    if (ct3d->hostvmem) {
+        address_space_destroy(&ct3d->hostvmem_as);
     }
 }
 

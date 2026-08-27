@@ -15,6 +15,7 @@
 #include "sysemu/hostmem.h"
 #include "sysemu/numa.h"
 #include "hw/pci/msix.h"
+#include "hw/cxl/cxl.h"
 #include "hw/cxl/cxl_device.h"
 
 #define DWORD_BYTE 4
