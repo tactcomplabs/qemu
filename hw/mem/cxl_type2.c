@@ -1,0 +1,1157 @@
+#include "qemu/osdep.h"
+
+#include <errno.h>
+#include <sys/types.h>
+
+#include "hw/cxl/cxl.h"
+#include "hw/cxl/cxl_device.h"
+#include "hw/pci/pci.h"
+#include "hw/pci/msix.h"
+#include "hw/qdev-properties.h"
+#include "sysemu/hostmem.h"
+#include "trace.h"
+#include "qapi/error.h"
+#include "qemu/module.h"
+#include "qemu/error-report.h"
+#include "qemu/sockets.h"
+#include "qemu/timer.h"
+
+#define DWORD_BYTE 4
+
+/* Default CDAT entries for a memory region */
+enum {
+    CT3_CDAT_DSMAS,
+    CT3_CDAT_DSLBIS0,
+    CT3_CDAT_DSLBIS1,
+    CT3_CDAT_DSLBIS2,
+    CT3_CDAT_DSLBIS3,
+    CT3_CDAT_DSEMTS,
+    CT3_CDAT_NUM_ENTRIES
+};
+
+static bool cxl_doe_cdat_rsp(DOECap *doe_cap)
+{
+    CDATObject *cdat = &CXL_ACCEL(doe_cap->pdev)->parent_obj.cxl_cstate.cdat;
+    uint16_t ent;
+    void *base;
+    uint32_t len;
+    CDATReq *req = pcie_doe_get_write_mbox_ptr(doe_cap);
+    CDATRsp rsp;
+
+    assert(cdat->entry_len);
+
+    /* Discard if request length mismatched */
+    if (pcie_doe_get_obj_len(req) < DIV_ROUND_UP(sizeof(CDATReq), DWORD_BYTE)) {
+        return false;
+    }
+
+    ent = req->entry_handle;
+    base = cdat->entry[ent].base;
+    len = cdat->entry[ent].length;
+
+    rsp = (CDATRsp) {
+        .header = {
+            .vendor_id = CXL_VENDOR_ID,
+            .data_obj_type = CXL_DOE_TABLE_ACCESS,
+            .reserved = 0x0,
+            .length = DIV_ROUND_UP((sizeof(rsp) + len), DWORD_BYTE),
+        },
+        .rsp_code = CXL_DOE_TAB_RSP,
+        .table_type = CXL_DOE_TAB_TYPE_CDAT,
+        .entry_handle = (ent < cdat->entry_len - 1) ?
+                        ent + 1 : CXL_DOE_TAB_ENT_MAX,
+    };
+
+    memcpy(doe_cap->read_mbox, &rsp, sizeof(rsp));
+    memcpy(doe_cap->read_mbox + DIV_ROUND_UP(sizeof(rsp), DWORD_BYTE), base,
+           len);
+
+    doe_cap->read_mbox_len += rsp.header.length;
+
+    return true;
+}
+
+static uint32_t ct2d_config_read(PCIDevice *pci_dev, uint32_t addr, int size)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(pci_dev);
+    uint32_t val;
+
+    if (pcie_doe_read_config(&ct2d->parent_obj.doe_cdat, addr, size, &val)) {
+        return val;
+    }
+
+    return pci_default_read_config(pci_dev, addr, size);
+}
+
+static void ct2d_config_write(PCIDevice *pci_dev, uint32_t addr, uint32_t val,
+                              int size)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(pci_dev);
+
+    pcie_doe_write_config(&ct2d->parent_obj.doe_cdat, addr, val, size);
+    pci_default_write_config(pci_dev, addr, val, size);
+    pcie_aer_write_config(pci_dev, addr, val, size);
+}
+
+/*
+ * Null value of all Fs suggested by IEEE RA guidelines for use of
+ * EU, OUI and CID
+ */
+#define UI64_NULL (~(0ULL))
+
+static void build_dvsecs(CXLAccelDev *ct2d)
+{
+    CXLType3Dev *parent = &ct2d->parent_obj;
+    CXLComponentState *cxl_cstate = &parent->cxl_cstate;
+    uint8_t *dvsec;
+    uint32_t range1_size_hi, range1_size_lo,
+        range1_base_hi = 0, range1_base_lo = 0, range2_size_hi = 0,
+        range2_size_lo = 0, range2_base_hi = 0, range2_base_lo = 0;
+
+    /*
+     * Volatile memory is mapped as (0x0)
+     * Persistent memory is mapped at (volatile->size)
+     */
+    if (parent->hostvmem) {
+        range1_size_hi = parent->hostvmem->size >> 32;
+        range1_size_lo =
+            (2 << 5) | (2 << 2) | 0x3 | (parent->hostvmem->size & 0xF0000000);
+        if (parent->hostpmem) {
+            range2_size_hi = parent->hostpmem->size >> 32;
+            range2_size_lo = (2 << 5) | (2 << 2) | 0x3 |
+                             (parent->hostpmem->size & 0xF0000000);
+        }
+    } else {
+        range1_size_hi = parent->hostpmem->size >> 32;
+        range1_size_lo =
+            (2 << 5) | (2 << 2) | 0x3 | (parent->hostpmem->size & 0xF0000000);
+    }
+
+    dvsec = (uint8_t *)&(CXLDVSECDevice){
+        .cap = 0x1f, /* cxl.cache | cxl.io | cxl.mem */
+        .ctrl = 0x2,
+        .status2 = 0x2,
+        .range1_size_hi = range1_size_hi,
+        .range1_size_lo = range1_size_lo,
+        .range1_base_hi = range1_base_hi,
+        .range1_base_lo = range1_base_lo,
+        .range2_size_hi = range2_size_hi,
+        .range2_size_lo = range2_size_lo,
+        .range2_base_hi = range2_base_hi,
+        .range2_base_lo = range2_base_lo,
+    };
+    cxl_component_create_dvsec(
+        cxl_cstate, CXL3_TYPE2_DEVICE, PCIE_CXL_DEVICE_DVSEC_LENGTH,
+        PCIE_CXL_DEVICE_DVSEC, PCIE_CXL2_DEVICE_DVSEC_REVID, dvsec);
+
+    dvsec = (uint8_t *)&(CXLDVSECRegisterLocator){
+        .rsvd = 0,
+        .reg0_base_lo = RBI_COMPONENT_REG | CXL_COMPONENT_REG_BAR_IDX,
+        .reg0_base_hi = 0,
+        .reg1_base_lo = RBI_CXL_DEVICE_REG | CXL_DEVICE_REG_BAR_IDX,
+        .reg1_base_hi = 0,
+    };
+    cxl_component_create_dvsec(cxl_cstate, CXL3_TYPE2_DEVICE,
+                               REG_LOC_DVSEC_LENGTH, REG_LOC_DVSEC,
+                               REG_LOC_DVSEC_REVID, dvsec);
+    dvsec = (uint8_t *)&(CXLDVSECDeviceGPF){
+        .phase2_duration = 0x603, /* 3 seconds */
+        .phase2_power = 0x33,     /* 0x33 miliwatts */
+    };
+    cxl_component_create_dvsec(cxl_cstate, CXL3_TYPE2_DEVICE,
+                               GPF_DEVICE_DVSEC_LENGTH, GPF_DEVICE_DVSEC,
+                               GPF_DEVICE_DVSEC_REVID, dvsec);
+
+    dvsec = (uint8_t *)&(CXLDVSECPortFlexBus){
+        .cap = 0x26,                     /* 68B, IO, Mem, non-MLD */
+        .ctrl = 0x02,                    /* IO always enabled */
+        .status = 0x26,                  /* same as capabilities */
+        .rcvd_mod_ts_data_phase1 = 0xef, /* WTF? */
+    };
+    cxl_component_create_dvsec(
+        cxl_cstate, CXL3_TYPE2_DEVICE, PCIE_FLEXBUS_PORT_DVSEC_LENGTH_2_0,
+        PCIE_FLEXBUS_PORT_DVSEC, PCIE_FLEXBUS_PORT_DVSEC_REVID_2_0, dvsec);
+}
+
+static DOEProtocol doe_cdat_prot[] = {
+    { CXL_VENDOR_ID, CXL_DOE_TABLE_ACCESS, cxl_doe_cdat_rsp }, {}
+};
+
+static Property cxl_accel_props[] = {
+    DEFINE_PROP_STRING("socket-path", CXLAccelDev, socket_path),
+
+    DEFINE_PROP_STRING("socket-role", CXLAccelDev, socket_role_str),
+
+    DEFINE_PROP_END_OF_LIST(),
+};
+
+static uint64_t ct2d_get_lsa_size(CXLAccelDev *ct2d)
+{
+    return get_lsa_size(&ct2d->parent_obj);
+}
+
+static uint64_t ct2d_get_lsa(CXLAccelDev *ct2d, void *buf, uint64_t size,
+                             uint64_t offset)
+{
+    return get_lsa(&ct2d->parent_obj, buf, size, offset);
+}
+
+static void ct2d_set_lsa(CXLAccelDev *ct2d, const void *buf, uint64_t size,
+                         uint64_t offset)
+{
+    set_lsa(&ct2d->parent_obj, buf, size, offset);
+}
+
+static bool ct2d_set_cacheline(CXLAccelDev *ct2d, uint64_t dpa_offset,
+                               uint8_t *data)
+{
+    return set_cacheline(&ct2d->parent_obj, dpa_offset, data);
+}
+
+#define CXL_GMER_VALID_CHANNEL   BIT(0)
+#define CXL_GMER_VALID_RANK      BIT(1)
+#define CXL_GMER_VALID_DEVICE    BIT(2)
+#define CXL_GMER_VALID_COMPONENT BIT(3)
+
+#define CXL_DRAM_VALID_CHANNEL         BIT(0)
+#define CXL_DRAM_VALID_RANK            BIT(1)
+#define CXL_DRAM_VALID_NIBBLE_MASK     BIT(2)
+#define CXL_DRAM_VALID_BANK_GROUP      BIT(3)
+#define CXL_DRAM_VALID_BANK            BIT(4)
+#define CXL_DRAM_VALID_ROW             BIT(5)
+#define CXL_DRAM_VALID_COLUMN          BIT(6)
+#define CXL_DRAM_VALID_CORRECTION_MASK BIT(7)
+
+/* Fixed retry interval for device-side reconnect; no backoff, no cap */
+#define CXL_ACCEL_RECONNECT_INTERVAL_MS 500
+/* Throttle "still trying to reconnect" warnings to roughly every 10s */
+#define CXL_ACCEL_RECONNECT_WARN_EVERY 20
+
+/* Define prototypes up front to avoid dependency hell */
+static void cxl_accel_rearm_socket(CXLAccelDev *ct2d);
+static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool reconnect);
+static void cxl_accel_read_cb(void *opaque);
+static void cxl_accel_write_cb(void *opaque);
+static void cxl_accel_transport_reset(CXLAccelDev *ct2d);
+static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d);
+static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp);
+static void cxl_accel_reconnect_timer_cb(void *opaque);
+
+/*
+ * @brief Set up fd handlers after socket is successfully opened
+ * This registers each fd with the same AIOContext owned by the QEMU main loop
+ * NOTE: Do the callbacks fire in separate AIOThreads?
+ * If not, the main thread is blocked in aio_poll() until the callback finishes
+ */
+static void cxl_accel_rearm_socket(CXLAccelDev *ct2d)
+{
+    if (ct2d->sockfd < 0) {
+        return;
+    }
+
+    if (ct2d->connect_pending) {
+        qemu_set_fd_handler(ct2d->sockfd, NULL, cxl_accel_write_cb, ct2d);
+    } else if (ct2d->tx_len > 0) {
+        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, cxl_accel_write_cb,
+                            ct2d); /* enable both reading and writing */
+    } else {
+        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL,
+                            ct2d); /* no transmission, only reading */
+    }
+}
+
+/*
+ * @brief Close socket resources after error, peer closure, or teardown
+ * @param should_reconnect: whether to schedule a device-side reconnect attempt
+ * after tearing down state. Must be false when called from teardown paths
+ * (cxl_accel_cleanup_socket_state), since re-arming a timer on an object
+ * that's being destroyed would be a use-after-free risk.
+ */
+static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
+{
+    if (ct2d->sockfd >= 0) {
+        qemu_set_fd_handler(ct2d->sockfd, NULL, NULL, NULL);
+        close(ct2d->sockfd);
+        ct2d->sockfd = -1;
+    }
+
+    ct2d->peer_connected = false;
+    ct2d->connect_pending = false;
+    ct2d->rx_len = 0;
+    ct2d->tx_len = 0;
+    ct2d->tx_pos = 0;
+
+    if (should_reconnect && ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
+        cxl_accel_arm_reconnect_timer(ct2d);
+    }
+}
+
+/* Validate received message header and prepare full frame */
+static bool cxl_accel_frame_ready(const struct cxl_accel_msg_hdr *hdr,
+                                  size_t *frame_len)
+{
+    switch (hdr->opcode) {
+    case OP_READ:
+        /* Reads carry no payload, so just check that payload_len == 0 */
+        if (hdr->payload_len != 0) {
+            return false;
+        }
+        /* Frame is ready and only contains the flyweight header */
+        *frame_len = sizeof(*hdr);
+        return true;
+
+    case OP_WRITE:
+        /* Only allow writes at the granularity of a single cache line */
+        if (hdr->payload_len != CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+            return false;
+        }
+        /* Frame is ready and contains both header and cache line */
+        *frame_len = sizeof(*hdr) + hdr->payload_len;
+        return true;
+
+    case OP_COMPLETION:
+        /*
+         * TODO: Decide what operations necessitate a completion
+         * Right now, we have:
+         * OP_READ: completion has cache line => payload_len ==
+         * CXL_ACCEL_SOCKET_MAX_PAYLOAD
+         * OP_WRITE: completion just returns status => payload_len == 0
+         */
+        if (hdr->payload_len != 0 &&
+            hdr->payload_len != CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+            return false;
+        }
+        /* Frame is ready and has operation-dependent size */
+        *frame_len = sizeof(*hdr) + hdr->payload_len;
+        return true;
+
+    default:
+        return false; /* unrecognized opcode */
+    }
+}
+
+/* Consume len bytes from the receive buffer */
+static void cxl_accel_consume_rx(CXLAccelDev *ct2d, size_t len)
+{
+    if (len >= ct2d->rx_len) {
+        ct2d->rx_len = 0; /* entire array is now available */
+        return;
+    }
+
+    memmove(ct2d->rx_buf, ct2d->rx_buf + len, ct2d->rx_len - len);
+    ct2d->rx_len -= len;
+}
+
+/*
+ * Determine guest address space and starting offset
+ * The underlying memory region (volative/permanent) is determined by dpa_offset
+ */
+static bool cxl_accel_line_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
+                                 AddressSpace **as, uint64_t *as_offset)
+{
+    MemoryRegion *vmr = NULL, *pmr = NULL;
+    CXLType3Dev *parent = &ct2d->parent_obj;
+
+    if (parent->hostvmem) {
+        vmr = host_memory_backend_get_memory(parent->hostvmem);
+    }
+    if (parent->hostpmem) {
+        pmr = host_memory_backend_get_memory(parent->hostpmem);
+    }
+
+    if (!vmr && !pmr) {
+        return false;
+    }
+
+    /*
+     * TODO: For CXL Type 3 devices, this function takes in the host address
+     * H2D address translation is done by cxl_type3_dpa()
+     * For now, assume an identity mapping for address translation
+     * If we're sticking with line_idx in the payload, then our device address
+     * is dpa_offset = line_idx * CXL_ACCEL_SOCKET_MAX_PAYLOAD
+     */
+
+    /* Out of bounds read */
+    if (dpa_offset + CXL_ACCEL_SOCKET_MAX_PAYLOAD >
+        parent->cxl_dstate.mem_size) {
+        return false;
+    }
+
+    /* Attach volative/permanent memdev depending on device offset */
+    if (vmr) {
+        if (dpa_offset < memory_region_size(vmr)) {
+            *as = &parent->hostvmem_as;
+        } else {
+            *as = &parent->hostpmem_as;
+            dpa_offset -= memory_region_size(vmr);
+        }
+    } else {
+        *as = &parent->hostpmem_as;
+    }
+
+    *as_offset = dpa_offset;
+    return true;
+}
+
+/* Read a cache line from the current device's MMIO region */
+bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
+                              uint8_t *data)
+{
+    AddressSpace *as;
+    uint64_t as_offset;
+    uint64_t dpa_offset = (uint64_t)line_idx * CXL_ACCEL_SOCKET_MAX_PAYLOAD;
+
+    if (!cxl_accel_line_to_as(ct2d, dpa_offset, &as, &as_offset)) {
+        return false;
+    }
+
+    /* TODO: Should there be any difference between D2H and H2D reads? */
+    return address_space_read(as, as_offset, MEMTXATTRS_UNSPECIFIED, data,
+                              CXL_ACCEL_SOCKET_MAX_PAYLOAD) == MEMTX_OK;
+}
+
+/* Write the cache line present in data to current device's MMIO region */
+bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
+                               const uint8_t *data)
+{
+    AddressSpace *as;
+    uint64_t as_offset;
+    uint64_t dpa_offset = (uint64_t)line_idx * CXL_ACCEL_SOCKET_MAX_PAYLOAD;
+
+    if (!cxl_accel_line_to_as(ct2d, dpa_offset, &as, &as_offset)) {
+        return false;
+    }
+
+    return address_space_write(as, as_offset, MEMTXATTRS_UNSPECIFIED, data,
+                               CXL_ACCEL_SOCKET_MAX_PAYLOAD) == MEMTX_OK;
+}
+
+/*
+ * Executes the operation present in *hdr
+ * Generates completion packet and adds to tx_queue, if necessary
+ */
+static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
+                                   const struct cxl_accel_msg_hdr *hdr,
+                                   const uint8_t *payload)
+{
+    struct cxl_accel_msg_hdr rsp = {
+        .opcode = OP_COMPLETION,
+        .tag = hdr->tag,
+        .line_idx = hdr->line_idx,
+        .status = STATUS_OK,
+        .payload_len = 0,
+    };
+
+    switch (hdr->opcode) {
+    case OP_READ:
+        if (hdr->payload_len != 0) {
+            return false; /* protocol error */
+        }
+
+        trace_cxl_accel_frame_read(hdr->tag, hdr->line_idx);
+        rsp.payload_len = CXL_ACCEL_SOCKET_MAX_PAYLOAD;
+        if (!cxl_accel_read_cacheline(ct2d, hdr->line_idx,
+                                      ct2d->tx_buf + sizeof(rsp))) {
+            rsp.status = STATUS_ERR_IO;
+            rsp.payload_len = 0;
+        }
+        break;
+
+    case OP_WRITE:
+        if (hdr->payload_len != CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+            return false; /* protocol error */
+        }
+
+        trace_cxl_accel_frame_write(hdr->tag, hdr->line_idx);
+        if (!cxl_accel_write_cacheline(ct2d, hdr->line_idx, payload)) {
+            rsp.status = STATUS_ERR_IO;
+        }
+        break;
+
+    case OP_COMPLETION:
+        if (hdr->payload_len != 0) {
+            /*
+             * TODO: Where should the results of a read completion go?
+             * For now, write into the host's memory at the same line index
+             * We also stash the completion status and first eight bytes into
+             * the device struct This is helpful for testing purposes, to ensure
+             * that the result is what we expect TBD on whether we keep both of
+             * these behaviors in future iterations
+             */
+
+            uint64_t first8 = 0;
+
+            memcpy(&first8, payload, sizeof(first8));
+            ct2d->last_completion_status = hdr->status;
+            ct2d->last_completion_first8 = first8;
+            trace_cxl_accel_read_completion_ack(hdr->tag, hdr->line_idx,
+                                                hdr->payload_len);
+            trace_cxl_accel_read_completion_data(hdr->tag, hdr->line_idx,
+                                                 hdr->status, first8);
+
+            if (!cxl_accel_write_cacheline(ct2d, hdr->line_idx, payload)) {
+                warn_report("cxl-accel: failed to store read completion for "
+                            "line %u",
+                            hdr->line_idx);
+            }
+        } else {
+            /* Write completions have no payload, just log an ack */
+            trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->line_idx,
+                                                  hdr->payload_len);
+        }
+        return true; /* no work needed */
+
+    default:
+        return false; /* unknown opcode */
+    }
+
+    /* Write the completion packet to the transmit buffer and add to queue */
+    memcpy(ct2d->tx_buf, &rsp, sizeof(rsp));
+    trace_cxl_accel_completion_sent(rsp.tag, rsp.line_idx, rsp.status,
+                                    rsp.payload_len);
+    cxl_accel_queue_tx(ct2d, rsp.payload_len);
+    return true;
+}
+
+/* Callback to execute when a socket is readable */
+static void cxl_accel_read_cb(void *opaque)
+{
+    CXLAccelDev *ct2d = opaque;
+
+    if (ct2d->connect_pending || ct2d->sockfd < 0) {
+        return;
+    }
+
+    while (true) {
+        struct cxl_accel_msg_hdr hdr;
+        ssize_t ret;
+
+        /* Received entire transmission and buffer is full */
+        if (ct2d->rx_len == sizeof(ct2d->rx_buf)) {
+            trace_cxl_accel_peer_disconnected(ct2d->socket_path,
+                                              "rx buffer full", true);
+            cxl_accel_close_peer(ct2d, true);
+            return;
+        }
+
+        /* Read from send buffer until recv() succeeds or errors out */
+        do {
+            ret = recv(ct2d->sockfd, ct2d->rx_buf + ct2d->rx_len,
+                       sizeof(ct2d->rx_buf) - ct2d->rx_len, 0);
+        } while (ret < 0 && errno == EINTR);
+
+        /* Connection closed by peer */
+        if (ret == 0) {
+            trace_cxl_accel_peer_disconnected(
+                ct2d->socket_path, "peer closed connection (EOF)", true);
+            cxl_accel_close_peer(ct2d, true);
+            return;
+        }
+
+        /* recv() failed, can we ignore the error? */
+        if (ret < 0) {
+            /* EAGAIN and EWOULDBLOCK are fine (send buffer is empty) */
+            /* Can try to read the rest of the data later */
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            /* Some other error occurred, close connection */
+            trace_cxl_accel_peer_disconnected(ct2d->socket_path, "recv() error",
+                                              true);
+            cxl_accel_close_peer(ct2d, true);
+            return;
+        }
+
+        ct2d->rx_len += ret;
+
+        /* Do we have enough bytes to fill the header? */
+        while (ct2d->rx_len >= sizeof(hdr)) {
+            size_t frame_len;
+            memcpy(&hdr, ct2d->rx_buf, sizeof(hdr));
+
+            /* Is the frame ill-formed? */
+            if (!cxl_accel_frame_ready(&hdr, &frame_len)) {
+                return;
+            }
+
+            /* Reading the message will always cause buffer overflow, abort */
+            if (frame_len > sizeof(ct2d->rx_buf)) {
+                trace_cxl_accel_peer_disconnected(
+                    ct2d->socket_path, "frame too large for receive buffer",
+                    true);
+                cxl_accel_close_peer(ct2d, true);
+                return;
+            }
+
+            /* Whole frame hasn't arrived yet; wait for the rest */
+            if (ct2d->rx_len < frame_len) {
+                return;
+            }
+
+            /*
+             * Don't process operation if we have an ongoing transmission
+             * Otherwise, we risk polluting the transaction buffer
+             * Make an exception for completions, since no resp is required
+             */
+            if (ct2d->tx_len > 0 && hdr.opcode != OP_COMPLETION) {
+                return;
+            }
+
+            /* Exceute the operation and queue completion packet */
+            if (!cxl_accel_handle_frame(ct2d, &hdr,
+                                        ct2d->rx_buf + sizeof(hdr))) {
+                trace_cxl_accel_peer_disconnected(
+                    ct2d->socket_path, "protocol error in frame", true);
+                cxl_accel_close_peer(ct2d, true);
+                return;
+            }
+
+            /* Make space in the receive buffer for next transaction */
+            cxl_accel_consume_rx(ct2d, frame_len);
+
+            if (ct2d->tx_len > 0) {
+                return;
+            }
+        }
+    }
+}
+
+/* Callback to execute when a socket is writable */
+static void cxl_accel_write_cb(void *opaque)
+{
+    CXLAccelDev *ct2d = opaque;
+    ssize_t ret;
+
+    if (ct2d->sockfd < 0) {
+        return;
+    }
+
+    if (ct2d->connect_pending) {
+        int so_error = 0;
+        socklen_t len = sizeof(so_error);
+
+        /* Did connect() work? */
+        if (getsockopt(ct2d->sockfd, SOL_SOCKET, SO_ERROR, &so_error, &len) <
+                0 ||
+            so_error != 0) {
+            trace_cxl_accel_peer_disconnected(ct2d->socket_path,
+                                              "async connect failed", true);
+            cxl_accel_close_peer(ct2d, true);
+            return;
+        }
+
+        ct2d->connect_pending = false;
+        ct2d->peer_connected = true;
+        trace_cxl_accel_peer_connected(ct2d->socket_path,
+                                       ct2d->socket_role_str);
+        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
+        return;
+    }
+
+    if (ct2d->tx_pos >= ct2d->tx_len) {
+        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
+        return;
+    }
+
+    /* Write data until send() succeeds or errors out  */
+    do {
+        ret = send(ct2d->sockfd, ct2d->tx_buf + ct2d->tx_pos,
+                   ct2d->tx_len - ct2d->tx_pos, MSG_NOSIGNAL);
+    } while (ret < 0 && errno == EINTR);
+
+    /* send() returned an error */
+    if (ret < 0) {
+        /* Send buffer is full, retry again later */
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return;
+        }
+        /* Hit some other error, close connection */
+        trace_cxl_accel_peer_disconnected(ct2d->socket_path, "send() error",
+                                          true);
+        cxl_accel_close_peer(ct2d, true);
+        return;
+    }
+
+    /* Connection closed by peer, close our socket */
+    if (ret == 0) {
+        trace_cxl_accel_peer_disconnected(
+            ct2d->socket_path, "peer closed connection (EOF on send)", true);
+        cxl_accel_close_peer(ct2d, true);
+        return;
+    }
+
+    ct2d->tx_pos += ret;
+    if (ct2d->tx_pos >= ct2d->tx_len) {
+        ct2d->tx_len = 0;
+        ct2d->tx_pos = 0;
+        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
+    }
+}
+
+/* Add frame to the transmit queue */
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len)
+{
+    assert(payload_len <=
+           CXL_ACCEL_SOCKET_MAX_PAYLOAD); /* no buffer overflow */
+    assert(ct2d->sockfd >= 0);            /* socket exists */
+    assert(ct2d->tx_len == 0);            /* no ongoing transmission */
+
+    ct2d->tx_len = sizeof(struct cxl_accel_msg_hdr) + payload_len;
+    ct2d->tx_pos = 0;
+    cxl_accel_rearm_socket(ct2d);
+    cxl_accel_write_cb(ct2d);
+}
+
+static void cxl_accel_transport_reset(CXLAccelDev *ct2d)
+{
+    ct2d->rx_len = 0;
+    ct2d->tx_len = 0;
+    ct2d->tx_pos = 0;
+    cxl_accel_rearm_socket(ct2d);
+}
+
+static void cxl_accel_reset(DeviceState *dev)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(dev);
+    CXLType3Dev *ct3d = &ct2d->parent_obj;
+    uint32_t *reg_state = ct3d->cxl_cstate.crb.cache_mem_registers;
+    uint32_t *write_msk = ct3d->cxl_cstate.crb.cache_mem_regs_write_mask;
+
+    cxl_component_register_init_common(reg_state, write_msk, CXL3_TYPE2_DEVICE);
+    cxl_device_register_init_common(&ct3d->cxl_dstate);
+    cxl_accel_transport_reset(ct2d);
+}
+
+/* Set up listener socket at socket_path on host */
+static int cxl_accel_socket_listen(CXLAccelDev *ct2d)
+{
+    ct2d->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    if (ct2d->listen_fd < 0) {
+        return -errno;
+    }
+
+    qemu_socket_set_nonblock(ct2d->listen_fd);
+
+    memset(&ct2d->addr, 0, sizeof(ct2d->addr));
+
+    ct2d->addr.sun_family = AF_UNIX;
+    strncpy(ct2d->addr.sun_path, ct2d->socket_path,
+            sizeof(ct2d->addr.sun_path) - 1);
+
+    unlink(ct2d->socket_path);
+
+    if (bind(ct2d->listen_fd, (struct sockaddr *)&ct2d->addr,
+             sizeof(ct2d->addr)) < 0) {
+        return -errno;
+    }
+
+    if (listen(ct2d->listen_fd, 1) < 0) {
+        return -errno;
+    }
+
+    trace_cxl_accel_listen_started(ct2d->socket_path);
+    return 0;
+}
+
+/* Socket Client Connect Helper */
+
+static int cxl_accel_socket_connect(CXLAccelDev *ct2d)
+{
+    ct2d->sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    if (ct2d->sockfd < 0) {
+        return -errno;
+    }
+
+    qemu_socket_set_nonblock(ct2d->sockfd);
+
+    memset(&ct2d->addr, 0, sizeof(ct2d->addr));
+
+    ct2d->addr.sun_family = AF_UNIX;
+
+    strncpy(ct2d->addr.sun_path, ct2d->socket_path,
+            sizeof(ct2d->addr.sun_path) - 1);
+
+    if (connect(ct2d->sockfd, (struct sockaddr *)&ct2d->addr,
+                sizeof(ct2d->addr)) < 0) {
+        if (errno == EINPROGRESS) {
+            ct2d->connect_pending = true;
+            return 0;
+        }
+
+        /* No connection made, return errno to caller for retry */
+        int saved_errno = errno;
+        close(ct2d->sockfd);
+        ct2d->sockfd = -1;
+        return -saved_errno;
+    }
+
+    ct2d->connect_pending = false;
+    ct2d->peer_connected = true;
+
+    return 0;
+}
+
+/* Accept Callback */
+
+static void cxl_accel_accept(void *opaque)
+{
+    CXLAccelDev *ct2d = opaque;
+    int fd;
+
+    fd = accept(ct2d->listen_fd, NULL, NULL);
+    if (fd < 0) {
+        return;
+    }
+
+    if (ct2d->sockfd >= 0) {
+        /*
+         * Already have a live peer; reject the new connection rather than
+         * clobbering in-flight state. listen_fd's handler is left installed
+         * so the next connection (once the current peer disconnects, which
+         * resets sockfd to -1 via cxl_accel_close_peer) is accepted normally.
+         */
+        close(fd);
+        return;
+    }
+
+    qemu_socket_set_nonblock(fd);
+    ct2d->sockfd = fd;
+    ct2d->peer_connected = true;
+    ct2d->connect_pending = false;
+    trace_cxl_accel_peer_connected(ct2d->socket_path, ct2d->socket_role_str);
+    qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
+}
+
+static bool cxl_accel_set_role(CXLAccelDev *ct2d, Error **errp)
+{
+    if (!ct2d->socket_role_str) {
+        error_setg(errp, "cxl-accel requires socket-role");
+        return false;
+    }
+
+    if (strcmp(ct2d->socket_role_str, "device") == 0) {
+        ct2d->socket_role = CXL_ACCEL_SOCKET_ROLE_DEVICE;
+        return true;
+    }
+
+    if (strcmp(ct2d->socket_role_str, "host") == 0) {
+        ct2d->socket_role = CXL_ACCEL_SOCKET_ROLE_HOST;
+        return true;
+    }
+
+    error_setg(errp, "cxl-accel unknown socket role %s, must be device or host",
+               ct2d->socket_role_str);
+    return false;
+}
+
+/*
+ * Errors that plausibly mean "the peer process hasn't started/isn't
+ * listening yet" rather than a real configuration problem.
+ * ECONNREFUSED = server socket hasn't run bind() and listen() yet
+ * ENOENT = socket file doesn't exist yet
+ */
+static bool cxl_accel_connect_err_is_retryable(int err)
+{
+    return err == ECONNREFUSED || err == ENOENT;
+}
+
+static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d)
+{
+    trace_cxl_accel_reconnect_scheduled(ct2d->socket_path,
+                                        ct2d->reconnect_attempts);
+    timer_mod(ct2d->reconnect_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                                         CXL_ACCEL_RECONNECT_INTERVAL_MS);
+}
+
+/*
+ * Attempt one connect(). On success, arms the read/write fd handlers. On a
+ * retryable failure, logs (throttled) and arms the reconnect timer, leaving
+ * errp untouched. On a fatal failure, sets *errp.
+ */
+static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp)
+{
+    /* Throttle the trace function, so we don't pollute the logs */
+    if (ct2d->reconnect_attempts % CXL_ACCEL_RECONNECT_WARN_EVERY == 0) {
+        trace_cxl_accel_connect_attempt(ct2d->socket_path,
+                                        ct2d->reconnect_attempts);
+    }
+
+    int ret = cxl_accel_socket_connect(ct2d);
+
+    if (ret == 0) { /* success */
+        ct2d->reconnect_attempts = 0;
+        trace_cxl_accel_peer_connected(ct2d->socket_path,
+                                       ct2d->socket_role_str);
+        cxl_accel_rearm_socket(ct2d);
+        return;
+    }
+
+    if (cxl_accel_connect_err_is_retryable(-ret)) {
+        if (ct2d->reconnect_attempts % CXL_ACCEL_RECONNECT_WARN_EVERY == 0) {
+            warn_report("cxl-accel: peer not reachable at '%s' (%s), retrying",
+                        ct2d->socket_path, strerror(-ret));
+        }
+        ct2d->reconnect_attempts++;
+        cxl_accel_arm_reconnect_timer(ct2d);
+        return;
+    }
+
+    trace_cxl_accel_connect_fatal(ct2d->socket_path, strerror(-ret));
+    error_setg(errp, "cxl-accel: failed to connect to '%s': %s",
+               ct2d->socket_path, strerror(-ret));
+}
+
+static void cxl_accel_reconnect_timer_cb(void *opaque)
+{
+    CXLAccelDev *ct2d = opaque;
+    Error *local_err = NULL;
+
+    cxl_accel_device_try_connect(ct2d, &local_err);
+    if (local_err) {
+        /*
+         * Fatal misconfiguration discovered after realize() already
+         * returned success; nothing to propagate it to, so log and give up
+         * (no re-arm) rather than crashing the VM.
+         */
+        error_report_err(local_err);
+    }
+}
+
+static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
+{
+    /* Teardown: never schedule a reconnect on an object being destroyed */
+    trace_cxl_accel_peer_disconnected(ct2d->socket_path, "device teardown",
+                                      false);
+    cxl_accel_close_peer(ct2d, false);
+
+    if (ct2d->reconnect_timer) {
+        timer_free(ct2d->reconnect_timer);
+        ct2d->reconnect_timer = NULL;
+    }
+
+    if (ct2d->listen_fd >= 0) {
+        qemu_set_fd_handler(ct2d->listen_fd, NULL, NULL, NULL);
+        close(ct2d->listen_fd);
+        ct2d->listen_fd = -1;
+    }
+
+    if (ct2d->socket_path && ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_HOST) {
+        unlink(ct2d->socket_path);
+    }
+}
+
+/*
+ * Device realization for cxl_accel
+ * The majority of the body is copied from ct3_realize()
+ * Opt for inline over a function call so that we can use the type 2
+ * build_dvsecs(), which sets different capability registers than type 3
+ */
+static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(pdev);
+
+    /* begin ct3_realize() */
+    CXLType3Dev *ct3d = &ct2d->parent_obj;
+    CXLComponentState *cxl_cstate = &ct3d->cxl_cstate;
+    ComponentRegisters *regs = &cxl_cstate->crb;
+    MemoryRegion *mr = &regs->component_registers;
+    uint8_t *pci_conf = pdev->config;
+    unsigned short msix_num = 6;
+    int i, rc, ret;
+
+    QTAILQ_INIT(&ct3d->error_list);
+
+    if (!cxl_setup_memory(ct3d, errp)) {
+        return;
+    }
+
+    pci_config_set_prog_interface(pci_conf, 0x10);
+
+    pcie_endpoint_cap_init(pdev, 0x80);
+    if (ct3d->sn != UI64_NULL) {
+        pcie_dev_ser_num_init(pdev, 0x100, ct3d->sn);
+        cxl_cstate->dvsec_offset = 0x100 + 0x0c;
+    } else {
+        cxl_cstate->dvsec_offset = 0x100;
+    }
+
+    ct3d->cxl_cstate.pdev = pdev;
+    build_dvsecs(ct2d);
+
+    regs->special_ops = g_new0(MemoryRegionOps, 1);
+    regs->special_ops->write = ct3d_reg_write;
+
+    cxl_component_register_block_init(OBJECT(pdev), cxl_cstate, TYPE_CXL_TYPE3);
+
+    pci_register_bar(
+        pdev, CXL_COMPONENT_REG_BAR_IDX,
+        PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64, mr);
+
+    cxl_device_register_block_init(OBJECT(pdev), &ct3d->cxl_dstate);
+    pci_register_bar(pdev, CXL_DEVICE_REG_BAR_IDX,
+                     PCI_BASE_ADDRESS_SPACE_MEMORY |
+                         PCI_BASE_ADDRESS_MEM_TYPE_64,
+                     &ct3d->cxl_dstate.device_registers);
+
+    /* MSI(-X) Initailization */
+    rc = msix_init_exclusive_bar(pdev, msix_num, 4, NULL);
+    if (rc) {
+        goto err_address_space_free;
+    }
+    for (i = 0; i < msix_num; i++) {
+        msix_vector_use(pdev, i);
+    }
+
+    /* DOE Initailization */
+    pcie_doe_init(pdev, &ct3d->doe_cdat, 0x190, doe_cdat_prot, true, 0);
+
+    cxl_cstate->cdat.build_cdat_table = ct3_build_cdat_table;
+    cxl_cstate->cdat.free_cdat_table = ct3_free_cdat_table;
+    cxl_cstate->cdat.private = ct3d;
+    cxl_doe_cdat_init(cxl_cstate, errp);
+    if (*errp) {
+        goto err_free_special_ops;
+    }
+
+    pcie_cap_deverr_init(pdev);
+    /* Leave a bit of room for expansion */
+    rc = pcie_aer_init(pdev, PCI_ERR_VER, 0x200, PCI_ERR_SIZEOF, NULL);
+    if (rc) {
+        goto err_release_cdat;
+    }
+    cxl_event_init(&ct3d->cxl_dstate, 2);
+    /* end ct3_realize() */
+
+    if (!ct2d->socket_path) {
+        error_setg(errp, "cxl-accel requires socket-path");
+        return;
+    }
+
+    ct2d->peer_connected = false;
+    ct2d->connect_pending = false;
+    ct2d->rx_len = 0;
+    ct2d->tx_len = 0;
+    ct2d->tx_pos = 0;
+    ct2d->reconnect_timer = NULL;
+    ct2d->reconnect_attempts = 0;
+    /*
+     * QOM zero-initializes new objects, so without this, sockfd/listen_fd
+     * default to 0, which happens to be the fd reserved for stdin. Every "is
+     * there a live socket" check relies on a negative fd indicating there's no
+     * socket
+     */
+    ct2d->sockfd = -1;
+    ct2d->listen_fd = -1;
+
+    if (!cxl_accel_set_role(ct2d, errp)) {
+        cxl_accel_cleanup_socket_state(ct2d);
+        return;
+    }
+
+    /*
+     * Set up the initial connection between device and host
+     * Host acts as the server (e.g. bind(), accept()) and device the client
+     * (e.g. connect()) This can be done WLOG, since communication is
+     * full-duplex after the initial connection is established
+     */
+    if (ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_HOST) {
+
+        ret = cxl_accel_socket_listen(ct2d);
+
+        if (ret < 0) {
+            error_setg(errp, "failed to create accelerator listener");
+            cxl_accel_cleanup_socket_state(ct2d);
+            return;
+        }
+
+        qemu_set_fd_handler(ct2d->listen_fd, cxl_accel_accept, NULL, ct2d);
+
+    } else {
+
+        ct2d->reconnect_timer = timer_new_ms(
+            QEMU_CLOCK_REALTIME, cxl_accel_reconnect_timer_cb, ct2d);
+
+        /*
+         * The peer's host-side listener may not be up yet, even if host and
+         * device VMs launch concurrently. A retryable failure here is not
+         * fatal: cxl_accel_device_try_connect() arms the reconnect timer
+         * instead of setting errp, so realize() still succeeds and the
+         * transport comes up in the background once the peer is reachable.
+         */
+        cxl_accel_device_try_connect(ct2d, errp);
+
+        if (*errp) {
+            cxl_accel_cleanup_socket_state(ct2d);
+            return;
+        }
+    }
+
+    return;
+
+err_release_cdat:
+    cxl_doe_cdat_release(cxl_cstate);
+err_free_special_ops:
+    g_free(regs->special_ops);
+err_address_space_free:
+    if (ct3d->hostpmem) {
+        address_space_destroy(&ct3d->hostpmem_as);
+    }
+    if (ct3d->hostvmem) {
+        address_space_destroy(&ct3d->hostvmem_as);
+    }
+}
+
+/* Identical to cxl_t3_exit(), with extra socket cleanup */
+static void cxl_accel_exit(PCIDevice *pdev)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(pdev);
+    ct3_exit((PCIDevice *)&ct2d->parent_obj);
+    cxl_accel_cleanup_socket_state(ct2d);
+}
+
+/* Accelerator Class Initialization */
+
+static void cxl_accel_class_init(ObjectClass *oc, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    PCIDeviceClass *pc = PCI_DEVICE_CLASS(oc);
+    CXLAccelClass *cvc = CXL_ACCEL_CLASS(oc);
+
+    pc->realize = cxl_accel_realize;
+    pc->exit = cxl_accel_exit;
+    pc->class_id = PCI_CLASS_CXL_QEMU_ACCEL;
+    pc->vendor_id = PCI_VENDOR_ID_INTEL;
+    pc->device_id = 0xd94;
+    pc->revision = 1;
+
+    pc->config_write = ct2d_config_write;
+    pc->config_read = ct2d_config_read;
+
+    dc->desc = "CXL Accelerator Device (Type 2)";
+    dc->reset = cxl_accel_reset;
+
+    /* Add accelerator-only properties. */
+    device_class_set_props(dc, cxl_accel_props);
+
+    cvc->get_lsa_size = ct2d_get_lsa_size;
+    cvc->get_lsa = ct2d_get_lsa;
+    cvc->set_lsa = ct2d_set_lsa;
+    cvc->set_cacheline = ct2d_set_cacheline;
+}
+
+static const TypeInfo cxl_accel_dev_info = {
+    .name = TYPE_CXL_ACCEL,
+    .parent = TYPE_CXL_TYPE3,
+    .class_size = sizeof(struct CXLAccelClass),
+    .class_init = cxl_accel_class_init,
+    .instance_size = sizeof(CXLAccelDev),
+};
+
+static void cxl_accel_dev_registers(void)
+{
+    type_register_static(&cxl_accel_dev_info);
+}
+
+type_init(cxl_accel_dev_registers);

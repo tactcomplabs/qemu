@@ -6,3 +6,19 @@ mhp_pc_dimm_assigned_slot(int slot) "%d"
 memory_device_pre_plug(const char *id, uint64_t addr) "id=%s addr=0x%"PRIx64
 memory_device_plug(const char *id, uint64_t addr) "id=%s addr=0x%"PRIx64
 memory_device_unplug(const char *id, uint64_t addr) "id=%s addr=0x%"PRIx64
+
+# cxl_type2.c
+cxl_accel_listen_started(const char *socket_path) "path=%s"
+cxl_accel_connect_attempt(const char *socket_path, uint32_t attempt) "path=%s attempt=%u"
+cxl_accel_peer_connected(const char *socket_path, const char *role) "path=%s role=%s"
+cxl_accel_peer_disconnected(const char *socket_path, const char *reason, bool will_reconnect) "path=%s reason=%s will_reconnect=%d"
+cxl_accel_reconnect_scheduled(const char *socket_path, uint32_t attempt) "path=%s attempt=%u"
+cxl_accel_connect_fatal(const char *socket_path, const char *reason) "path=%s reason=%s"
+cxl_accel_frame_read(uint8_t tag, uint16_t line_idx) "tag=%u line_idx=%u"
+cxl_accel_frame_write(uint8_t tag, uint16_t line_idx) "tag=%u line_idx=%u"
+cxl_accel_frame_completion_recv(uint8_t tag, uint16_t line_idx, uint32_t payload_len) "tag=%u line_idx=%u payload_len=%u"
+cxl_accel_read_completion_ack(uint8_t tag, uint16_t line_idx, uint32_t payload_len) "tag=%u line_idx=%u payload_len=%u"
+cxl_accel_completion_sent(uint8_t tag, uint16_t line_idx, uint8_t status, uint32_t payload_len) "tag=%u line_idx=%u status=%u payload_len=%u"
+cxl_accel_read_completion_data(uint8_t tag, uint16_t line_idx, uint8_t status, uint64_t first8) "tag=%u line_idx=%u status=%u first8=0x%" PRIx64
+cxl_accel_read_request_sent(uint8_t tag, uint16_t line_idx) "tag=%u line_idx=%u"
+cxl_accel_write_request_sent(uint8_t tag, uint16_t line_idx, uint64_t first8) "tag=%u line_idx=%u first8=0x%" PRIx64

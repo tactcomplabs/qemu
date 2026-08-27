@@ -14,14 +14,9 @@
 #include "qemu/rcu.h"
 #include "sysemu/hostmem.h"
 #include "sysemu/numa.h"
-#include "hw/cxl/cxl.h"
 #include "hw/pci/msix.h"
-/* Socket Headers */
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
-#include <errno.h>
+#include "hw/cxl/cxl.h"
+#include "hw/cxl/cxl_device.h"
 
 #define DWORD_BYTE 4
 
@@ -36,9 +31,9 @@ enum {
     CT3_CDAT_NUM_ENTRIES
 };
 
-static int ct3_build_cdat_entries_for_mr(CDATSubHeader **cdat_table,
-                                         int dsmad_handle, MemoryRegion *mr,
-                                         bool is_pmem, uint64_t dpa_base)
+int ct3_build_cdat_entries_for_mr(CDATSubHeader **cdat_table, int dsmad_handle,
+                                  MemoryRegion *mr, bool is_pmem,
+                                  uint64_t dpa_base)
 {
     g_autofree CDATDsmas *dsmas = NULL;
     g_autofree CDATDslbis *dslbis0 = NULL;
@@ -157,7 +152,7 @@ static int ct3_build_cdat_entries_for_mr(CDATSubHeader **cdat_table,
     return 0;
 }
 
-static int ct3_build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
+int ct3_build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
 {
     g_autofree CDATSubHeader **table = NULL;
     CXLType3Dev *ct3d = priv;
@@ -203,10 +198,9 @@ static int ct3_build_cdat_table(CDATSubHeader ***cdat_table, void *priv)
     }
 
     if (nonvolatile_mr) {
-        rc = ct3_build_cdat_entries_for_mr(&(table[cur_ent]), dsmad_handle++,
-                                           nonvolatile_mr, true,
-                                           (volatile_mr ?
-                                            memory_region_size(volatile_mr) : 0));
+        rc = ct3_build_cdat_entries_for_mr(
+            &(table[cur_ent]), dsmad_handle++, nonvolatile_mr, true,
+            (volatile_mr ? memory_region_size(volatile_mr) : 0));
         if (rc < 0) {
             goto error_cleanup;
         }
@@ -224,7 +218,7 @@ error_cleanup:
     return rc;
 }
 
-static void ct3_free_cdat_table(CDATSubHeader **cdat_table, int num, void *priv)
+void ct3_free_cdat_table(CDATSubHeader **cdat_table, int num, void *priv)
 {
     int i;
 
@@ -246,8 +240,7 @@ static bool cxl_doe_cdat_rsp(DOECap *doe_cap)
     assert(cdat->entry_len);
 
     /* Discard if request length mismatched */
-    if (pcie_doe_get_obj_len(req) <
-        DIV_ROUND_UP(sizeof(CDATReq), DWORD_BYTE)) {
+    if (pcie_doe_get_obj_len(req) < DIV_ROUND_UP(sizeof(CDATReq), DWORD_BYTE)) {
         return false;
     }
 
@@ -269,15 +262,15 @@ static bool cxl_doe_cdat_rsp(DOECap *doe_cap)
     };
 
     memcpy(doe_cap->read_mbox, &rsp, sizeof(rsp));
-    memcpy(doe_cap->read_mbox + DIV_ROUND_UP(sizeof(rsp), DWORD_BYTE),
-           base, len);
+    memcpy(doe_cap->read_mbox + DIV_ROUND_UP(sizeof(rsp), DWORD_BYTE), base,
+           len);
 
     doe_cap->read_mbox_len += rsp.header.length;
 
     return true;
 }
 
-static uint32_t ct3d_config_read(PCIDevice *pci_dev, uint32_t addr, int size)
+uint32_t ct3d_config_read(PCIDevice *pci_dev, uint32_t addr, int size)
 {
     CXLType3Dev *ct3d = CXL_TYPE3(pci_dev);
     uint32_t val;
@@ -289,8 +282,8 @@ static uint32_t ct3d_config_read(PCIDevice *pci_dev, uint32_t addr, int size)
     return pci_default_read_config(pci_dev, addr, size);
 }
 
-static void ct3d_config_write(PCIDevice *pci_dev, uint32_t addr, uint32_t val,
-                              int size)
+void ct3d_config_write(PCIDevice *pci_dev, uint32_t addr, uint32_t val,
+                       int size)
 {
     CXLType3Dev *ct3d = CXL_TYPE3(pci_dev);
 
@@ -310,9 +303,8 @@ static void build_dvsecs(CXLType3Dev *ct3d)
     CXLComponentState *cxl_cstate = &ct3d->cxl_cstate;
     uint8_t *dvsec;
     uint32_t range1_size_hi, range1_size_lo,
-             range1_base_hi = 0, range1_base_lo = 0,
-             range2_size_hi = 0, range2_size_lo = 0,
-             range2_base_hi = 0, range2_base_lo = 0;
+        range1_base_hi = 0, range1_base_lo = 0, range2_size_hi = 0,
+        range2_size_lo = 0, range2_base_hi = 0, range2_base_lo = 0;
 
     /*
      * Volatile memory is mapped as (0x0)
@@ -320,17 +312,17 @@ static void build_dvsecs(CXLType3Dev *ct3d)
      */
     if (ct3d->hostvmem) {
         range1_size_hi = ct3d->hostvmem->size >> 32;
-        range1_size_lo = (2 << 5) | (2 << 2) | 0x3 |
-                         (ct3d->hostvmem->size & 0xF0000000);
+        range1_size_lo =
+            (2 << 5) | (2 << 2) | 0x3 | (ct3d->hostvmem->size & 0xF0000000);
         if (ct3d->hostpmem) {
             range2_size_hi = ct3d->hostpmem->size >> 32;
-            range2_size_lo = (2 << 5) | (2 << 2) | 0x3 |
-                             (ct3d->hostpmem->size & 0xF0000000);
+            range2_size_lo =
+                (2 << 5) | (2 << 2) | 0x3 | (ct3d->hostpmem->size & 0xF0000000);
         }
     } else {
         range1_size_hi = ct3d->hostpmem->size >> 32;
-        range1_size_lo = (2 << 5) | (2 << 2) | 0x3 |
-                         (ct3d->hostpmem->size & 0xF0000000);
+        range1_size_lo =
+            (2 << 5) | (2 << 2) | 0x3 | (ct3d->hostpmem->size & 0xF0000000);
     }
 
     dvsec = (uint8_t *)&(CXLDVSECDevice){
@@ -346,13 +338,12 @@ static void build_dvsecs(CXLType3Dev *ct3d)
         .range2_base_hi = range2_base_hi,
         .range2_base_lo = range2_base_lo,
     };
-    cxl_component_create_dvsec(cxl_cstate, CXL2_TYPE3_DEVICE,
-                               PCIE_CXL_DEVICE_DVSEC_LENGTH,
-                               PCIE_CXL_DEVICE_DVSEC,
-                               PCIE_CXL2_DEVICE_DVSEC_REVID, dvsec);
+    cxl_component_create_dvsec(
+        cxl_cstate, CXL2_TYPE3_DEVICE, PCIE_CXL_DEVICE_DVSEC_LENGTH,
+        PCIE_CXL_DEVICE_DVSEC, PCIE_CXL2_DEVICE_DVSEC_REVID, dvsec);
 
     dvsec = (uint8_t *)&(CXLDVSECRegisterLocator){
-        .rsvd         = 0,
+        .rsvd = 0,
         .reg0_base_lo = RBI_COMPONENT_REG | CXL_COMPONENT_REG_BAR_IDX,
         .reg0_base_hi = 0,
         .reg1_base_lo = RBI_CXL_DEVICE_REG | CXL_DEVICE_REG_BAR_IDX,
@@ -363,25 +354,24 @@ static void build_dvsecs(CXLType3Dev *ct3d)
                                REG_LOC_DVSEC_REVID, dvsec);
     dvsec = (uint8_t *)&(CXLDVSECDeviceGPF){
         .phase2_duration = 0x603, /* 3 seconds */
-        .phase2_power = 0x33, /* 0x33 miliwatts */
+        .phase2_power = 0x33,     /* 0x33 miliwatts */
     };
     cxl_component_create_dvsec(cxl_cstate, CXL2_TYPE3_DEVICE,
                                GPF_DEVICE_DVSEC_LENGTH, GPF_DEVICE_DVSEC,
                                GPF_DEVICE_DVSEC_REVID, dvsec);
 
     dvsec = (uint8_t *)&(CXLDVSECPortFlexBus){
-        .cap                     = 0x26, /* 68B, IO, Mem, non-MLD */
-        .ctrl                    = 0x02, /* IO always enabled */
-        .status                  = 0x26, /* same as capabilities */
+        .cap = 0x26,                     /* 68B, IO, Mem, non-MLD */
+        .ctrl = 0x02,                    /* IO always enabled */
+        .status = 0x26,                  /* same as capabilities */
         .rcvd_mod_ts_data_phase1 = 0xef, /* WTF? */
     };
-    cxl_component_create_dvsec(cxl_cstate, CXL2_TYPE3_DEVICE,
-                               PCIE_FLEXBUS_PORT_DVSEC_LENGTH_2_0,
-                               PCIE_FLEXBUS_PORT_DVSEC,
-                               PCIE_FLEXBUS_PORT_DVSEC_REVID_2_0, dvsec);
+    cxl_component_create_dvsec(
+        cxl_cstate, CXL2_TYPE3_DEVICE, PCIE_FLEXBUS_PORT_DVSEC_LENGTH_2_0,
+        PCIE_FLEXBUS_PORT_DVSEC, PCIE_FLEXBUS_PORT_DVSEC_REVID_2_0, dvsec);
 }
 
-static void hdm_decoder_commit(CXLType3Dev *ct3d, int which)
+void hdm_decoder_commit(CXLType3Dev *ct3d, int which)
 {
     ComponentRegisters *cregs = &ct3d->cxl_cstate.crb;
     uint32_t *cache_mem = cregs->cache_mem_registers;
@@ -397,7 +387,7 @@ static void hdm_decoder_commit(CXLType3Dev *ct3d, int which)
     stl_le_p(cache_mem + R_CXL_HDM_DECODER0_CTRL, ctrl);
 }
 
-static void hdm_decoder_uncommit(CXLType3Dev *ct3d, int which)
+void hdm_decoder_uncommit(CXLType3Dev *ct3d, int which)
 {
     ComponentRegisters *cregs = &ct3d->cxl_cstate.crb;
     uint32_t *cache_mem = cregs->cache_mem_registers;
@@ -413,68 +403,7 @@ static void hdm_decoder_uncommit(CXLType3Dev *ct3d, int which)
     stl_le_p(cache_mem + R_CXL_HDM_DECODER0_CTRL, ctrl);
 }
 
-static int ct3d_qmp_uncor_err_to_cxl(CxlUncorErrorType qmp_err)
-{
-    switch (qmp_err) {
-    case CXL_UNCOR_ERROR_TYPE_CACHE_DATA_PARITY:
-        return CXL_RAS_UNC_ERR_CACHE_DATA_PARITY;
-    case CXL_UNCOR_ERROR_TYPE_CACHE_ADDRESS_PARITY:
-        return CXL_RAS_UNC_ERR_CACHE_ADDRESS_PARITY;
-    case CXL_UNCOR_ERROR_TYPE_CACHE_BE_PARITY:
-        return CXL_RAS_UNC_ERR_CACHE_BE_PARITY;
-    case CXL_UNCOR_ERROR_TYPE_CACHE_DATA_ECC:
-        return CXL_RAS_UNC_ERR_CACHE_DATA_ECC;
-    case CXL_UNCOR_ERROR_TYPE_MEM_DATA_PARITY:
-        return CXL_RAS_UNC_ERR_MEM_DATA_PARITY;
-    case CXL_UNCOR_ERROR_TYPE_MEM_ADDRESS_PARITY:
-        return CXL_RAS_UNC_ERR_MEM_ADDRESS_PARITY;
-    case CXL_UNCOR_ERROR_TYPE_MEM_BE_PARITY:
-        return CXL_RAS_UNC_ERR_MEM_BE_PARITY;
-    case CXL_UNCOR_ERROR_TYPE_MEM_DATA_ECC:
-        return CXL_RAS_UNC_ERR_MEM_DATA_ECC;
-    case CXL_UNCOR_ERROR_TYPE_REINIT_THRESHOLD:
-        return CXL_RAS_UNC_ERR_REINIT_THRESHOLD;
-    case CXL_UNCOR_ERROR_TYPE_RSVD_ENCODING:
-        return CXL_RAS_UNC_ERR_RSVD_ENCODING;
-    case CXL_UNCOR_ERROR_TYPE_POISON_RECEIVED:
-        return CXL_RAS_UNC_ERR_POISON_RECEIVED;
-    case CXL_UNCOR_ERROR_TYPE_RECEIVER_OVERFLOW:
-        return CXL_RAS_UNC_ERR_RECEIVER_OVERFLOW;
-    case CXL_UNCOR_ERROR_TYPE_INTERNAL:
-        return CXL_RAS_UNC_ERR_INTERNAL;
-    case CXL_UNCOR_ERROR_TYPE_CXL_IDE_TX:
-        return CXL_RAS_UNC_ERR_CXL_IDE_TX;
-    case CXL_UNCOR_ERROR_TYPE_CXL_IDE_RX:
-        return CXL_RAS_UNC_ERR_CXL_IDE_RX;
-    default:
-        return -EINVAL;
-    }
-}
-
-static int ct3d_qmp_cor_err_to_cxl(CxlCorErrorType qmp_err)
-{
-    switch (qmp_err) {
-    case CXL_COR_ERROR_TYPE_CACHE_DATA_ECC:
-        return CXL_RAS_COR_ERR_CACHE_DATA_ECC;
-    case CXL_COR_ERROR_TYPE_MEM_DATA_ECC:
-        return CXL_RAS_COR_ERR_MEM_DATA_ECC;
-    case CXL_COR_ERROR_TYPE_CRC_THRESHOLD:
-        return CXL_RAS_COR_ERR_CRC_THRESHOLD;
-    case CXL_COR_ERROR_TYPE_RETRY_THRESHOLD:
-        return CXL_RAS_COR_ERR_RETRY_THRESHOLD;
-    case CXL_COR_ERROR_TYPE_CACHE_POISON_RECEIVED:
-        return CXL_RAS_COR_ERR_CACHE_POISON_RECEIVED;
-    case CXL_COR_ERROR_TYPE_MEM_POISON_RECEIVED:
-        return CXL_RAS_COR_ERR_MEM_POISON_RECEIVED;
-    case CXL_COR_ERROR_TYPE_PHYSICAL:
-        return CXL_RAS_COR_ERR_PHYSICAL;
-    default:
-        return -EINVAL;
-    }
-}
-
-static void ct3d_reg_write(void *opaque, hwaddr offset, uint64_t value,
-                           unsigned size)
+void ct3d_reg_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
     CXLComponentState *cxl_cstate = opaque;
     ComponentRegisters *cregs = &cxl_cstate->crb;
@@ -493,10 +422,10 @@ static void ct3d_reg_write(void *opaque, hwaddr offset, uint64_t value,
         should_uncommit = !should_commit;
         which_hdm = 0;
         break;
-    case A_CXL_RAS_UNC_ERR_STATUS:
-    {
+    case A_CXL_RAS_UNC_ERR_STATUS: {
         uint32_t capctrl = ldl_le_p(cache_mem + R_CXL_RAS_ERR_CAP_CTRL);
-        uint32_t fe = FIELD_EX32(capctrl, CXL_RAS_ERR_CAP_CTRL, FIRST_ERROR_POINTER);
+        uint32_t fe =
+            FIELD_EX32(capctrl, CXL_RAS_ERR_CAP_CTRL, FIRST_ERROR_POINTER);
         CXLError *cxl_err;
         uint32_t unc_err;
 
@@ -515,7 +444,8 @@ static void ct3d_reg_write(void *opaque, hwaddr offset, uint64_t value,
                  * closest to behavior of hardware not capable of multiple
                  * header recording.
                  */
-                QTAILQ_FOREACH_SAFE(cxl_err, &ct3d->error_list, node, cxl_next) {
+                QTAILQ_FOREACH_SAFE(cxl_err, &ct3d->error_list, node, cxl_next)
+                {
                     if ((1 << cxl_err->type) & value) {
                         QTAILQ_REMOVE(&ct3d->error_list, cxl_err, node);
                         g_free(cxl_err);
@@ -548,22 +478,22 @@ static void ct3d_reg_write(void *opaque, hwaddr offset, uint64_t value,
                  * r6.0 6.2.4.2 to set the first error pointer to a status
                  * bit that will never be used.
                  */
-                capctrl = FIELD_DP32(capctrl, CXL_RAS_ERR_CAP_CTRL,
-                                     FIRST_ERROR_POINTER,
-                                     CXL_RAS_UNC_ERR_CXL_UNUSED);
+                capctrl =
+                    FIELD_DP32(capctrl, CXL_RAS_ERR_CAP_CTRL,
+                               FIRST_ERROR_POINTER, CXL_RAS_UNC_ERR_CXL_UNUSED);
             }
             stl_le_p((uint8_t *)cache_mem + A_CXL_RAS_ERR_CAP_CTRL, capctrl);
         }
         unc_err = 0;
-        QTAILQ_FOREACH(cxl_err, &ct3d->error_list, node) {
+        QTAILQ_FOREACH(cxl_err, &ct3d->error_list, node)
+        {
             unc_err |= 1 << cxl_err->type;
         }
         stl_le_p((uint8_t *)cache_mem + offset, unc_err);
 
         return;
     }
-    case A_CXL_RAS_COR_ERR_STATUS:
-    {
+    case A_CXL_RAS_COR_ERR_STATUS: {
         uint32_t rw1c = value;
         uint32_t temp = ldl_le_p((uint8_t *)cache_mem + offset);
         temp &= ~rw1c;
@@ -582,7 +512,7 @@ static void ct3d_reg_write(void *opaque, hwaddr offset, uint64_t value,
     }
 }
 
-static bool cxl_setup_memory(CXLType3Dev *ct3d, Error **errp)
+bool cxl_setup_memory(CXLType3Dev *ct3d, Error **errp)
 {
     DeviceState *ds = DEVICE(ct3d);
 
@@ -654,11 +584,10 @@ static bool cxl_setup_memory(CXLType3Dev *ct3d, Error **errp)
 }
 
 static DOEProtocol doe_cdat_prot[] = {
-    { CXL_VENDOR_ID, CXL_DOE_TABLE_ACCESS, cxl_doe_cdat_rsp },
-    { }
+    { CXL_VENDOR_ID, CXL_DOE_TABLE_ACCESS, cxl_doe_cdat_rsp }, {}
 };
 
-static void ct3_realize(PCIDevice *pci_dev, Error **errp)
+void ct3_realize(PCIDevice *pci_dev, Error **errp)
 {
     CXLType3Dev *ct3d = CXL_TYPE3(pci_dev);
     CXLComponentState *cxl_cstate = &ct3d->cxl_cstate;
@@ -730,9 +659,7 @@ static void ct3_realize(PCIDevice *pci_dev, Error **errp)
         goto err_release_cdat;
     }
     cxl_event_init(&ct3d->cxl_dstate, 2);
-    /* added socket fd */
-    ct3d->sockfd = socket(AF_UNIX, SOCK_STREAM,0);
-    //TODO: add error handling?
+
     return;
 
 err_release_cdat:
@@ -749,7 +676,7 @@ err_address_space_free:
     return;
 }
 
-static void ct3_exit(PCIDevice *pci_dev)
+void ct3_exit(PCIDevice *pci_dev)
 {
     CXLType3Dev *ct3d = CXL_TYPE3(pci_dev);
     CXLComponentState *cxl_cstate = &ct3d->cxl_cstate;
@@ -767,7 +694,7 @@ static void ct3_exit(PCIDevice *pci_dev)
 }
 
 /* TODO: Support multiple HDM decoders and DPA skip */
-static bool cxl_type3_dpa(CXLType3Dev *ct3d, hwaddr host_addr, uint64_t *dpa)
+bool cxl_type3_dpa(CXLType3Dev *ct3d, hwaddr host_addr, uint64_t *dpa)
 {
     uint32_t *cache_mem = ct3d->cxl_cstate.crb.cache_mem_registers;
     uint64_t decoder_base, decoder_size, hpa_offset;
@@ -783,7 +710,7 @@ static bool cxl_type3_dpa(CXLType3Dev *ct3d, hwaddr host_addr, uint64_t *dpa)
     hpa_offset = (uint64_t)host_addr - decoder_base;
 
     decoder_size = ((uint64_t)cache_mem[R_CXL_HDM_DECODER0_SIZE_HI] << 32) |
-        cache_mem[R_CXL_HDM_DECODER0_SIZE_LO];
+                   cache_mem[R_CXL_HDM_DECODER0_SIZE_LO];
     if (hpa_offset >= decoder_size) {
         return false;
     }
@@ -792,17 +719,16 @@ static bool cxl_type3_dpa(CXLType3Dev *ct3d, hwaddr host_addr, uint64_t *dpa)
     iw = FIELD_EX32(hdm0_ctrl, CXL_HDM_DECODER0_CTRL, IW);
     ig = FIELD_EX32(hdm0_ctrl, CXL_HDM_DECODER0_CTRL, IG);
 
-    *dpa = (MAKE_64BIT_MASK(0, 8 + ig) & hpa_offset) |
+    *dpa =
+        (MAKE_64BIT_MASK(0, 8 + ig) & hpa_offset) |
         ((MAKE_64BIT_MASK(8 + ig + iw, 64 - 8 - ig - iw) & hpa_offset) >> iw);
 
     return true;
 }
 
-static int cxl_type3_hpa_to_as_and_dpa(CXLType3Dev *ct3d,
-                                       hwaddr host_addr,
-                                       unsigned int size,
-                                       AddressSpace **as,
-                                       uint64_t *dpa_offset)
+int cxl_type3_hpa_to_as_and_dpa(CXLType3Dev *ct3d, hwaddr host_addr,
+                                unsigned int size, AddressSpace **as,
+                                uint64_t *dpa_offset)
 {
     MemoryRegion *vmr = NULL, *pmr = NULL;
 
@@ -846,8 +772,8 @@ MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
     AddressSpace *as = NULL;
     int res;
 
-    res = cxl_type3_hpa_to_as_and_dpa(CXL_TYPE3(d), host_addr, size,
-                                      &as, &dpa_offset);
+    res = cxl_type3_hpa_to_as_and_dpa(CXL_TYPE3(d), host_addr, size, &as,
+                                      &dpa_offset);
     if (res) {
         return MEMTX_ERROR;
     }
@@ -862,8 +788,8 @@ MemTxResult cxl_type3_write(PCIDevice *d, hwaddr host_addr, uint64_t data,
     AddressSpace *as = NULL;
     int res;
 
-    res = cxl_type3_hpa_to_as_and_dpa(CXL_TYPE3(d), host_addr, size,
-                                      &as, &dpa_offset);
+    res = cxl_type3_hpa_to_as_and_dpa(CXL_TYPE3(d), host_addr, size, &as,
+                                      &dpa_offset);
     if (res) {
         return MEMTX_ERROR;
     }
@@ -871,7 +797,7 @@ MemTxResult cxl_type3_write(PCIDevice *d, hwaddr host_addr, uint64_t data,
     return address_space_write(as, dpa_offset, attrs, &data, size);
 }
 
-static void ct3d_reset(DeviceState *dev)
+void ct3d_reset(DeviceState *dev)
 {
     CXLType3Dev *ct3d = CXL_TYPE3(dev);
     uint32_t *reg_state = ct3d->cxl_cstate.crb.cache_mem_registers;
@@ -880,19 +806,6 @@ static void ct3d_reset(DeviceState *dev)
     cxl_component_register_init_common(reg_state, write_msk, CXL2_TYPE3_DEVICE);
     cxl_device_register_init_common(&ct3d->cxl_dstate);
 }
-
-static Property cxl_accel_props[] = {
-    DEFINE_PROP_STRING("socket-path",
-                       CXLType3Dev,
-                       socket_path),
-
-    DEFINE_PROP_BOOL("socket-server",
-                     CXLType3Dev,
-                     socket_server,
-                     false),
-
-    DEFINE_PROP_END_OF_LIST(),
-};
 
 static Property ct3_props[] = {
     DEFINE_PROP_LINK("memdev", CXLType3Dev, hostmem, TYPE_MEMORY_BACKEND,
@@ -908,7 +821,7 @@ static Property ct3_props[] = {
     DEFINE_PROP_END_OF_LIST(),
 };
 
-static uint64_t get_lsa_size(CXLType3Dev *ct3d)
+uint64_t get_lsa_size(CXLType3Dev *ct3d)
 {
     MemoryRegion *mr;
 
@@ -920,15 +833,13 @@ static uint64_t get_lsa_size(CXLType3Dev *ct3d)
     return memory_region_size(mr);
 }
 
-static void validate_lsa_access(MemoryRegion *mr, uint64_t size,
-                                uint64_t offset)
+void validate_lsa_access(MemoryRegion *mr, uint64_t size, uint64_t offset)
 {
     assert(offset + size <= memory_region_size(mr));
     assert(offset + size > offset);
 }
 
-static uint64_t get_lsa(CXLType3Dev *ct3d, void *buf, uint64_t size,
-                    uint64_t offset)
+uint64_t get_lsa(CXLType3Dev *ct3d, void *buf, uint64_t size, uint64_t offset)
 {
     MemoryRegion *mr;
     void *lsa;
@@ -946,8 +857,7 @@ static uint64_t get_lsa(CXLType3Dev *ct3d, void *buf, uint64_t size,
     return size;
 }
 
-static void set_lsa(CXLType3Dev *ct3d, const void *buf, uint64_t size,
-                    uint64_t offset)
+void set_lsa(CXLType3Dev *ct3d, const void *buf, uint64_t size, uint64_t offset)
 {
     MemoryRegion *mr;
     void *lsa;
@@ -969,7 +879,7 @@ static void set_lsa(CXLType3Dev *ct3d, const void *buf, uint64_t size,
      */
 }
 
-static bool set_cacheline(CXLType3Dev *ct3d, uint64_t dpa_offset, uint8_t *data)
+bool set_cacheline(CXLType3Dev *ct3d, uint64_t dpa_offset, uint8_t *data)
 {
     MemoryRegion *vmr = NULL, *pmr = NULL;
     AddressSpace *as;
@@ -1007,16 +917,31 @@ static bool set_cacheline(CXLType3Dev *ct3d, uint64_t dpa_offset, uint8_t *data)
 
 void cxl_set_poison_list_overflowed(CXLType3Dev *ct3d)
 {
-        ct3d->poison_list_overflowed = true;
-        ct3d->poison_list_overflow_ts =
-            cxl_device_get_timestamp(&ct3d->cxl_dstate);
+    ct3d->poison_list_overflowed = true;
+    ct3d->poison_list_overflow_ts = cxl_device_get_timestamp(&ct3d->cxl_dstate);
+}
+
+/*
+ * Determines if obj is a CXL Type 2 or 3 device
+ * If true, sets ct3d to the underlying type 3 device
+ */
+static bool get_ct3d_from_obj(Object *obj, CXLType3Dev *ct3d)
+{
+    if (object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
+        ct3d = CXL_TYPE3(obj);
+        return true;
+    } else if (object_dynamic_cast(obj, TYPE_CXL_ACCEL)) {
+        ct3d = &CXL_ACCEL(obj)->parent_obj;
+        return true;
+    }
+    return false;
 }
 
 void qmp_cxl_inject_poison(const char *path, uint64_t start, uint64_t length,
                            Error **errp)
 {
     Object *obj = object_resolve_path(path, NULL);
-    CXLType3Dev *ct3d;
+    CXLType3Dev *ct3d = NULL;
     CXLPoison *p;
 
     if (length % 64) {
@@ -1031,18 +956,19 @@ void qmp_cxl_inject_poison(const char *path, uint64_t start, uint64_t length,
         error_setg(errp, "Unable to resolve path");
         return;
     }
-    if (!object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
-        error_setg(errp, "Path does not point to a CXL type 3 device");
+    if (!get_ct3d_from_obj(obj, ct3d)) {
+        error_setg(errp,
+                   "Path does not point to a CXL type 2 or type 3 device");
         return;
     }
 
-    ct3d = CXL_TYPE3(obj);
-
-    QLIST_FOREACH(p, &ct3d->poison_list, node) {
+    QLIST_FOREACH(p, &ct3d->poison_list, node)
+    {
         if (((start >= p->start) && (start < p->start + p->length)) ||
             ((start + length > p->start) &&
              (start + length <= p->start + p->length))) {
-            error_setg(errp, "Overlap with existing poisoned region not supported");
+            error_setg(errp,
+                       "Overlap with existing poisoned region not supported");
             return;
         }
     }
@@ -1055,7 +981,8 @@ void qmp_cxl_inject_poison(const char *path, uint64_t start, uint64_t length,
     p = g_new0(CXLPoison, 1);
     p->length = length;
     p->start = start;
-    p->type = CXL_POISON_TYPE_INTERNAL; /* Different from injected via the mbox */
+    p->type =
+        CXL_POISON_TYPE_INTERNAL; /* Different from injected via the mbox */
 
     QLIST_INSERT_HEAD(&ct3d->poison_list, p, node);
     ct3d->poison_list_cnt++;
@@ -1068,7 +995,7 @@ void qmp_cxl_inject_uncorrectable_errors(const char *path,
 {
     Object *obj = object_resolve_path(path, NULL);
     static PCIEAERErr err = {};
-    CXLType3Dev *ct3d;
+    CXLType3Dev *ct3d = NULL;
     CXLError *cxl_err;
     uint32_t *reg_state;
     uint32_t unc_err;
@@ -1079,16 +1006,15 @@ void qmp_cxl_inject_uncorrectable_errors(const char *path,
         return;
     }
 
-    if (!object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
-        error_setg(errp, "Path does not point to a CXL type 3 device");
+    if (!get_ct3d_from_obj(obj, ct3d)) {
+        error_setg(errp,
+                   "Path does not point to a CXL type 2 or type 3 device");
         return;
     }
 
     err.status = PCI_ERR_UNC_INTN;
     err.source_id = pci_requester_id(PCI_DEVICE(obj));
     err.flags = 0;
-
-    ct3d = CXL_TYPE3(obj);
 
     first = QTAILQ_EMPTY(&ct3d->error_list);
     reg_state = ct3d->cxl_cstate.crb.cache_mem_registers;
@@ -1097,7 +1023,7 @@ void qmp_cxl_inject_uncorrectable_errors(const char *path,
         uint8_t header_count = 0;
         int cxl_err_code;
 
-        cxl_err_code = ct3d_qmp_uncor_err_to_cxl(errors->value->type);
+        cxl_err_code = qmp_uncor_err_to_cxl(errors->value->type);
         if (cxl_err_code < 0) {
             error_setg(errp, "Unknown error code");
             return;
@@ -1140,13 +1066,14 @@ void qmp_cxl_inject_uncorrectable_errors(const char *path,
             stl_le_p(header_log + i, cxl_err->header[i]);
         }
 
-        capctrl = FIELD_DP32(capctrl, CXL_RAS_ERR_CAP_CTRL,
-                             FIRST_ERROR_POINTER, cxl_err->type);
+        capctrl = FIELD_DP32(capctrl, CXL_RAS_ERR_CAP_CTRL, FIRST_ERROR_POINTER,
+                             cxl_err->type);
         stl_le_p(cache_mem + R_CXL_RAS_ERR_CAP_CTRL, capctrl);
     }
 
     unc_err = 0;
-    QTAILQ_FOREACH(cxl_err, &ct3d->error_list, node) {
+    QTAILQ_FOREACH(cxl_err, &ct3d->error_list, node)
+    {
         unc_err |= (1 << cxl_err->type);
     }
     if (!unc_err) {
@@ -1159,12 +1086,72 @@ void qmp_cxl_inject_uncorrectable_errors(const char *path,
     return;
 }
 
+int qmp_uncor_err_to_cxl(CxlUncorErrorType qmp_err)
+{
+    switch (qmp_err) {
+    case CXL_UNCOR_ERROR_TYPE_CACHE_DATA_PARITY:
+        return CXL_RAS_UNC_ERR_CACHE_DATA_PARITY;
+    case CXL_UNCOR_ERROR_TYPE_CACHE_ADDRESS_PARITY:
+        return CXL_RAS_UNC_ERR_CACHE_ADDRESS_PARITY;
+    case CXL_UNCOR_ERROR_TYPE_CACHE_BE_PARITY:
+        return CXL_RAS_UNC_ERR_CACHE_BE_PARITY;
+    case CXL_UNCOR_ERROR_TYPE_CACHE_DATA_ECC:
+        return CXL_RAS_UNC_ERR_CACHE_DATA_ECC;
+    case CXL_UNCOR_ERROR_TYPE_MEM_DATA_PARITY:
+        return CXL_RAS_UNC_ERR_MEM_DATA_PARITY;
+    case CXL_UNCOR_ERROR_TYPE_MEM_ADDRESS_PARITY:
+        return CXL_RAS_UNC_ERR_MEM_ADDRESS_PARITY;
+    case CXL_UNCOR_ERROR_TYPE_MEM_BE_PARITY:
+        return CXL_RAS_UNC_ERR_MEM_BE_PARITY;
+    case CXL_UNCOR_ERROR_TYPE_MEM_DATA_ECC:
+        return CXL_RAS_UNC_ERR_MEM_DATA_ECC;
+    case CXL_UNCOR_ERROR_TYPE_REINIT_THRESHOLD:
+        return CXL_RAS_UNC_ERR_REINIT_THRESHOLD;
+    case CXL_UNCOR_ERROR_TYPE_RSVD_ENCODING:
+        return CXL_RAS_UNC_ERR_RSVD_ENCODING;
+    case CXL_UNCOR_ERROR_TYPE_POISON_RECEIVED:
+        return CXL_RAS_UNC_ERR_POISON_RECEIVED;
+    case CXL_UNCOR_ERROR_TYPE_RECEIVER_OVERFLOW:
+        return CXL_RAS_UNC_ERR_RECEIVER_OVERFLOW;
+    case CXL_UNCOR_ERROR_TYPE_INTERNAL:
+        return CXL_RAS_UNC_ERR_INTERNAL;
+    case CXL_UNCOR_ERROR_TYPE_CXL_IDE_TX:
+        return CXL_RAS_UNC_ERR_CXL_IDE_TX;
+    case CXL_UNCOR_ERROR_TYPE_CXL_IDE_RX:
+        return CXL_RAS_UNC_ERR_CXL_IDE_RX;
+    default:
+        return -EINVAL;
+    }
+}
+
+int qmp_cor_err_to_cxl(CxlCorErrorType qmp_err)
+{
+    switch (qmp_err) {
+    case CXL_COR_ERROR_TYPE_CACHE_DATA_ECC:
+        return CXL_RAS_COR_ERR_CACHE_DATA_ECC;
+    case CXL_COR_ERROR_TYPE_MEM_DATA_ECC:
+        return CXL_RAS_COR_ERR_MEM_DATA_ECC;
+    case CXL_COR_ERROR_TYPE_CRC_THRESHOLD:
+        return CXL_RAS_COR_ERR_CRC_THRESHOLD;
+    case CXL_COR_ERROR_TYPE_RETRY_THRESHOLD:
+        return CXL_RAS_COR_ERR_RETRY_THRESHOLD;
+    case CXL_COR_ERROR_TYPE_CACHE_POISON_RECEIVED:
+        return CXL_RAS_COR_ERR_CACHE_POISON_RECEIVED;
+    case CXL_COR_ERROR_TYPE_MEM_POISON_RECEIVED:
+        return CXL_RAS_COR_ERR_MEM_POISON_RECEIVED;
+    case CXL_COR_ERROR_TYPE_PHYSICAL:
+        return CXL_RAS_COR_ERR_PHYSICAL;
+    default:
+        return -EINVAL;
+    }
+}
+
 void qmp_cxl_inject_correctable_error(const char *path, CxlCorErrorType type,
                                       Error **errp)
 {
     static PCIEAERErr err = {};
     Object *obj = object_resolve_path(path, NULL);
-    CXLType3Dev *ct3d;
+    CXLType3Dev *ct3d = NULL;
     uint32_t *reg_state;
     uint32_t cor_err;
     int cxl_err_type;
@@ -1177,22 +1164,27 @@ void qmp_cxl_inject_correctable_error(const char *path, CxlCorErrorType type,
         error_setg(errp, "Path does not point to a CXL type 3 device");
         return;
     }
+    if (!get_ct3d_from_obj(obj, ct3d)) {
+        error_setg(errp,
+                   "Path does not point to a CXL type 2 or type 3 device");
+        return;
+    }
 
     err.status = PCI_ERR_COR_INTERNAL;
     err.source_id = pci_requester_id(PCI_DEVICE(obj));
     err.flags = PCIE_AER_ERR_IS_CORRECTABLE;
 
-    ct3d = CXL_TYPE3(obj);
     reg_state = ct3d->cxl_cstate.crb.cache_mem_registers;
     cor_err = ldl_le_p(reg_state + R_CXL_RAS_COR_ERR_STATUS);
 
-    cxl_err_type = ct3d_qmp_cor_err_to_cxl(type);
+    cxl_err_type = qmp_cor_err_to_cxl(type);
     if (cxl_err_type < 0) {
         error_setg(errp, "Invalid COR error");
         return;
     }
     /* If the error is masked, nothting to do here */
-    if (!((1 << cxl_err_type) & ~ldl_le_p(reg_state + R_CXL_RAS_COR_ERR_MASK))) {
+    if (!((1 << cxl_err_type) &
+          ~ldl_le_p(reg_state + R_CXL_RAS_COR_ERR_MASK))) {
         return;
     }
 
@@ -1202,9 +1194,8 @@ void qmp_cxl_inject_correctable_error(const char *path, CxlCorErrorType type,
     pcie_aer_inject_error(PCI_DEVICE(obj), &err);
 }
 
-static void cxl_assign_event_header(CXLEventRecordHdr *hdr,
-                                    const QemuUUID *uuid, uint32_t flags,
-                                    uint8_t length, uint64_t timestamp)
+void cxl_assign_event_header(CXLEventRecordHdr *hdr, const QemuUUID *uuid,
+                             uint32_t flags, uint8_t length, uint64_t timestamp)
 {
     st24_le_p(&hdr->flags, flags);
     hdr->length = length;
@@ -1213,26 +1204,26 @@ static void cxl_assign_event_header(CXLEventRecordHdr *hdr,
 }
 
 static const QemuUUID gen_media_uuid = {
-    .data = UUID(0xfbcd0a77, 0xc260, 0x417f,
-                 0x85, 0xa9, 0x08, 0x8b, 0x16, 0x21, 0xeb, 0xa6),
+    .data = UUID(0xfbcd0a77, 0xc260, 0x417f, 0x85, 0xa9, 0x08, 0x8b, 0x16, 0x21,
+                 0xeb, 0xa6),
 };
 
 static const QemuUUID dram_uuid = {
-    .data = UUID(0x601dcbb3, 0x9c06, 0x4eab, 0xb8, 0xaf,
-                 0x4e, 0x9b, 0xfb, 0x5c, 0x96, 0x24),
+    .data = UUID(0x601dcbb3, 0x9c06, 0x4eab, 0xb8, 0xaf, 0x4e, 0x9b, 0xfb, 0x5c,
+                 0x96, 0x24),
 };
 
 static const QemuUUID memory_module_uuid = {
-    .data = UUID(0xfe927475, 0xdd59, 0x4339, 0xa5, 0x86,
-                 0x79, 0xba, 0xb1, 0x13, 0xb7, 0x74),
+    .data = UUID(0xfe927475, 0xdd59, 0x4339, 0xa5, 0x86, 0x79, 0xba, 0xb1, 0x13,
+                 0xb7, 0x74),
 };
 
-#define CXL_GMER_VALID_CHANNEL                          BIT(0)
-#define CXL_GMER_VALID_RANK                             BIT(1)
-#define CXL_GMER_VALID_DEVICE                           BIT(2)
-#define CXL_GMER_VALID_COMPONENT                        BIT(3)
+#define CXL_GMER_VALID_CHANNEL   BIT(0)
+#define CXL_GMER_VALID_RANK      BIT(1)
+#define CXL_GMER_VALID_DEVICE    BIT(2)
+#define CXL_GMER_VALID_COMPONENT BIT(3)
 
-static int ct3d_qmp_cxl_event_log_enc(CxlEventLog log)
+int ct3d_qmp_cxl_event_log_enc(CxlEventLog log)
 {
     switch (log) {
     case CXL_EVENT_LOG_INFORMATIONAL:
@@ -1243,27 +1234,23 @@ static int ct3d_qmp_cxl_event_log_enc(CxlEventLog log)
         return CXL_EVENT_TYPE_FAIL;
     case CXL_EVENT_LOG_FATAL:
         return CXL_EVENT_TYPE_FATAL;
-/* DCD not yet supported */
+        /* DCD not yet supported */
     default:
         return -EINVAL;
     }
 }
 /* Component ID is device specific.  Define this as a string. */
-void qmp_cxl_inject_general_media_event(const char *path, CxlEventLog log,
-                                        uint8_t flags, uint64_t dpa,
-                                        uint8_t descriptor, uint8_t type,
-                                        uint8_t transaction_type,
-                                        bool has_channel, uint8_t channel,
-                                        bool has_rank, uint8_t rank,
-                                        bool has_device, uint32_t device,
-                                        const char *component_id,
-                                        Error **errp)
+void qmp_cxl_inject_general_media_event(
+    const char *path, CxlEventLog log, uint8_t flags, uint64_t dpa,
+    uint8_t descriptor, uint8_t type, uint8_t transaction_type,
+    bool has_channel, uint8_t channel, bool has_rank, uint8_t rank,
+    bool has_device, uint32_t device, const char *component_id, Error **errp)
 {
     Object *obj = object_resolve_path(path, NULL);
     CXLEventGenMedia gem;
     CXLEventRecordHdr *hdr = &gem.hdr;
     CXLDeviceState *cxlds;
-    CXLType3Dev *ct3d;
+    CXLType3Dev *ct3d = NULL;
     uint16_t valid_flags = 0;
     uint8_t enc_log;
     int rc;
@@ -1272,11 +1259,11 @@ void qmp_cxl_inject_general_media_event(const char *path, CxlEventLog log,
         error_setg(errp, "Unable to resolve path");
         return;
     }
-    if (!object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
-        error_setg(errp, "Path does not point to a CXL type 3 device");
+    if (!get_ct3d_from_obj(obj, ct3d)) {
+        error_setg(errp,
+                   "Path does not point to a CXL type 2 or type 3 device");
         return;
     }
-    ct3d = CXL_TYPE3(obj);
     cxlds = &ct3d->cxl_dstate;
 
     rc = ct3d_qmp_cxl_event_log_enc(log);
@@ -1323,33 +1310,31 @@ void qmp_cxl_inject_general_media_event(const char *path, CxlEventLog log,
     }
 }
 
-#define CXL_DRAM_VALID_CHANNEL                          BIT(0)
-#define CXL_DRAM_VALID_RANK                             BIT(1)
-#define CXL_DRAM_VALID_NIBBLE_MASK                      BIT(2)
-#define CXL_DRAM_VALID_BANK_GROUP                       BIT(3)
-#define CXL_DRAM_VALID_BANK                             BIT(4)
-#define CXL_DRAM_VALID_ROW                              BIT(5)
-#define CXL_DRAM_VALID_COLUMN                           BIT(6)
-#define CXL_DRAM_VALID_CORRECTION_MASK                  BIT(7)
+#define CXL_DRAM_VALID_CHANNEL         BIT(0)
+#define CXL_DRAM_VALID_RANK            BIT(1)
+#define CXL_DRAM_VALID_NIBBLE_MASK     BIT(2)
+#define CXL_DRAM_VALID_BANK_GROUP      BIT(3)
+#define CXL_DRAM_VALID_BANK            BIT(4)
+#define CXL_DRAM_VALID_ROW             BIT(5)
+#define CXL_DRAM_VALID_COLUMN          BIT(6)
+#define CXL_DRAM_VALID_CORRECTION_MASK BIT(7)
 
 void qmp_cxl_inject_dram_event(const char *path, CxlEventLog log, uint8_t flags,
-                               uint64_t dpa, uint8_t descriptor,
-                               uint8_t type, uint8_t transaction_type,
-                               bool has_channel, uint8_t channel,
-                               bool has_rank, uint8_t rank,
+                               uint64_t dpa, uint8_t descriptor, uint8_t type,
+                               uint8_t transaction_type, bool has_channel,
+                               uint8_t channel, bool has_rank, uint8_t rank,
                                bool has_nibble_mask, uint32_t nibble_mask,
                                bool has_bank_group, uint8_t bank_group,
-                               bool has_bank, uint8_t bank,
-                               bool has_row, uint32_t row,
-                               bool has_column, uint16_t column,
-                               bool has_correction_mask, uint64List *correction_mask,
-                               Error **errp)
+                               bool has_bank, uint8_t bank, bool has_row,
+                               uint32_t row, bool has_column, uint16_t column,
+                               bool has_correction_mask,
+                               uint64List *correction_mask, Error **errp)
 {
     Object *obj = object_resolve_path(path, NULL);
     CXLEventDram dram;
     CXLEventRecordHdr *hdr = &dram.hdr;
     CXLDeviceState *cxlds;
-    CXLType3Dev *ct3d;
+    CXLType3Dev *ct3d = NULL;
     uint16_t valid_flags = 0;
     uint8_t enc_log;
     int rc;
@@ -1358,11 +1343,11 @@ void qmp_cxl_inject_dram_event(const char *path, CxlEventLog log, uint8_t flags,
         error_setg(errp, "Unable to resolve path");
         return;
     }
-    if (!object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
-        error_setg(errp, "Path does not point to a CXL type 3 device");
+    if (!get_ct3d_from_obj(obj, ct3d)) {
+        error_setg(errp,
+                   "Path does not point to a CXL type 2 or type 3 device");
         return;
     }
-    ct3d = CXL_TYPE3(obj);
     cxlds = &ct3d->cxl_dstate;
 
     rc = ct3d_qmp_cxl_event_log_enc(log);
@@ -1418,8 +1403,7 @@ void qmp_cxl_inject_dram_event(const char *path, CxlEventLog log, uint8_t flags,
     if (has_correction_mask) {
         int count = 0;
         while (correction_mask && count < 4) {
-            stq_le_p(&dram.correction_mask[count],
-                     correction_mask->value);
+            stq_le_p(&dram.correction_mask[count], correction_mask->value);
             count++;
             correction_mask = correction_mask->next;
         }
@@ -1434,23 +1418,18 @@ void qmp_cxl_inject_dram_event(const char *path, CxlEventLog log, uint8_t flags,
     return;
 }
 
-void qmp_cxl_inject_memory_module_event(const char *path, CxlEventLog log,
-                                        uint8_t flags, uint8_t type,
-                                        uint8_t health_status,
-                                        uint8_t media_status,
-                                        uint8_t additional_status,
-                                        uint8_t life_used,
-                                        int16_t temperature,
-                                        uint32_t dirty_shutdown_count,
-                                        uint32_t corrected_volatile_error_count,
-                                        uint32_t corrected_persistent_error_count,
-                                        Error **errp)
+void qmp_cxl_inject_memory_module_event(
+    const char *path, CxlEventLog log, uint8_t flags, uint8_t type,
+    uint8_t health_status, uint8_t media_status, uint8_t additional_status,
+    uint8_t life_used, int16_t temperature, uint32_t dirty_shutdown_count,
+    uint32_t corrected_volatile_error_count,
+    uint32_t corrected_persistent_error_count, Error **errp)
 {
     Object *obj = object_resolve_path(path, NULL);
     CXLEventMemoryModule module;
     CXLEventRecordHdr *hdr = &module.hdr;
     CXLDeviceState *cxlds;
-    CXLType3Dev *ct3d;
+    CXLType3Dev *ct3d = NULL;
     uint8_t enc_log;
     int rc;
 
@@ -1458,11 +1437,11 @@ void qmp_cxl_inject_memory_module_event(const char *path, CxlEventLog log,
         error_setg(errp, "Unable to resolve path");
         return;
     }
-    if (!object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
-        error_setg(errp, "Path does not point to a CXL type 3 device");
+    if (!get_ct3d_from_obj(obj, ct3d)) {
+        error_setg(errp,
+                   "Path does not point to a CXL type 2 or type 3 device");
         return;
     }
-    ct3d = CXL_TYPE3(obj);
     cxlds = &ct3d->cxl_dstate;
 
     rc = ct3d_qmp_cxl_event_log_enc(log);
@@ -1483,15 +1462,17 @@ void qmp_cxl_inject_memory_module_event(const char *path, CxlEventLog log,
     module.life_used = life_used;
     stw_le_p(&module.temperature, temperature);
     stl_le_p(&module.dirty_shutdown_count, dirty_shutdown_count);
-    stl_le_p(&module.corrected_volatile_error_count, corrected_volatile_error_count);
-    stl_le_p(&module.corrected_persistent_error_count, corrected_persistent_error_count);
+    stl_le_p(&module.corrected_volatile_error_count,
+             corrected_volatile_error_count);
+    stl_le_p(&module.corrected_persistent_error_count,
+             corrected_persistent_error_count);
 
     if (cxl_event_insert(cxlds, enc_log, (CXLEventRecordRaw *)&module)) {
         cxl_event_irq_assert(ct3d);
     }
 }
 
-static void ct3_class_init(ObjectClass *oc, void *data)
+void ct3_class_init(ObjectClass *oc, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     PCIDeviceClass *pc = PCI_DEVICE_CLASS(oc);
@@ -1524,256 +1505,14 @@ static const TypeInfo ct3d_info = {
     .class_size = sizeof(struct CXLType3Class),
     .class_init = ct3_class_init,
     .instance_size = sizeof(CXLType3Dev),
-    .interfaces = (InterfaceInfo[]) {
-        { INTERFACE_CXL_DEVICE },
-        { INTERFACE_PCIE_DEVICE },
-        {}
-    },
+    .interfaces = (InterfaceInfo[]){ { INTERFACE_CXL_DEVICE },
+                                     { INTERFACE_PCIE_DEVICE },
+                                     {} },
 };
 
-static void ct3d_registers(void)
+void ct3d_registers(void)
 {
     type_register_static(&ct3d_info);
 }
 
 type_init(ct3d_registers);
-
-static void accel_reset(DeviceState *dev)
-{
-    CXLAccelDev *acceld = CXL_ACCEL(dev);
-    uint32_t *reg_state = acceld->parent_obj.cxl_cstate.crb.cache_mem_registers;
-    uint32_t *write_msk = acceld->parent_obj.cxl_cstate.crb.cache_mem_regs_write_mask;
-
-    cxl_component_register_init_common(reg_state, write_msk, CXL3_TYPE2_DEVICE);
-    cxl_device_register_init_common(&acceld->parent_obj.cxl_dstate);
-}
-
-/* Socket Listen Helper Function */
-
-static int cxl_accel_socket_listen(CXLType3Dev *ct3d)
-{
-    ct3d->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-
-    if (ct3d->listen_fd < 0) {
-        return -errno;
-    }
-
-    memset(&ct3d->addr, 0, sizeof(ct3d->addr));
-
-    ct3d->addr.sun_family = AF_UNIX;
-
-    strncpy(ct3d->addr.sun_path,
-            ct3d->socket_path,
-            sizeof(ct3d->addr.sun_path) - 1);
-
-    unlink(ct3d->socket_path);
-
-    if (bind(ct3d->listen_fd,
-             (struct sockaddr *)&ct3d->addr,
-             sizeof(ct3d->addr)) < 0) {
-        return -errno;
-    }
-
-    if (listen(ct3d->listen_fd, 1) < 0) {
-        return -errno;
-    }
-
-    return 0;
-}
-
-
-/* Socket Client Connect Helper */
-
-static int cxl_accel_socket_connect(CXLType3Dev *ct3d)
-{
-    ct3d->sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
-
-    if (ct3d->sockfd < 0) {
-        return -errno;
-    }
-
-    memset(&ct3d->addr, 0, sizeof(ct3d->addr));
-
-    ct3d->addr.sun_family = AF_UNIX;
-
-    strncpy(ct3d->addr.sun_path,
-            ct3d->socket_path,
-            sizeof(ct3d->addr.sun_path) - 1);
-
-    if (connect(ct3d->sockfd,
-                (struct sockaddr *)&ct3d->addr,
-                sizeof(ct3d->addr)) < 0) {
-        return -errno;
-    }
-
-    return 0;
-}
-
-
-/* Receive Callback */
-
-static void cxl_accel_receive(void *opaque)
-{
-    CXLType3Dev *ct3d = opaque;
-
-    char buffer[256];
-
-    int ret = recv(ct3d->sockfd,
-                   buffer,
-                   sizeof(buffer) - 1,
-                   0);
-
-    if (ret <= 0) {
-        close(ct3d->sockfd);
-        ct3d->sockfd = -1;
-        return;
-    }
-
-    buffer[ret] = '\0';
-
-    printf("Received: %s\n", buffer);
-}
-
-
-/* Accept Callback */
-
-static void cxl_accel_accept(void *opaque)
-{
-    CXLType3Dev *ct3d = opaque;
-
-    int fd;
-
-    fd = accept(ct3d->listen_fd, NULL, NULL);
-
-    if (fd < 0) {
-        return;
-    }
-
-    ct3d->sockfd = fd;
-
-    /*
-     * Only need one peer connection.
-     */
-    qemu_set_fd_handler(ct3d->listen_fd,
-                        NULL,
-                        NULL,
-                        NULL);
-
-    /*
-     * Watch incoming messages.
-     */
-    qemu_set_fd_handler(ct3d->sockfd,
-                        cxl_accel_receive,
-                        NULL,
-                        ct3d);
-}
-
-
-/* Test Send Function */
-
-static void cxl_accel_send_test(CXLType3Dev *ct3d)
-{
-    char msg[] = "hello from accelerator";
-
-    send(ct3d->sockfd,
-         msg,
-         sizeof(msg),
-         0);
-}
-
-
-/* New realize callback */
-
-static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
-{
-    int ret;
-
-    /*
-     * Run normal Type 3 initialization first.
-     */
-    ct3_realize(pdev, errp);
-
-    if (*errp) {
-        return;
-    }
-
-    CXLType3Dev *ct3d = CXL_TYPE3(pdev);
-
-    if (!ct3d->socket_path) {
-        error_setg(errp,
-                   "cxl-accel requires socket-path");
-        return;
-    }
-
-
-    if (ct3d->socket_server) {
-
-        ret = cxl_accel_socket_listen(ct3d);
-
-        if (ret < 0) {
-            error_setg(errp,
-                       "failed to create accelerator listener");
-            return;
-        }
-
-
-        qemu_set_fd_handler(ct3d->listen_fd,
-                            cxl_accel_accept,
-                            NULL,
-                            ct3d);
-
-    } else {
-
-        ret = cxl_accel_socket_connect(ct3d);
-
-        if (ret < 0) {
-            error_setg(errp,
-                       "failed to connect accelerator socket");
-            return;
-        }
-
-        cxl_accel_send_test(ct3d);
-
-        qemu_set_fd_handler(ct3d->sockfd,
-                            cxl_accel_receive,
-                            NULL,
-                            ct3d);
-    }
-}
-
-
-/* Accelerator Class Initialization */
-
-static void cxl_accel_class_init(ObjectClass *oc, void *data)
-{
-    DeviceClass *dc = DEVICE_CLASS(oc);
-    PCIDeviceClass *pc = PCI_DEVICE_CLASS(oc);
-
-    pc->class_id = PCI_CLASS_CXL_QEMU_ACCEL;
-    pc->vendor_id = PCI_VENDOR_ID_INTEL;
-    pc->device_id = 0xd94;
-    pc->revision = 1;
-
-    dc->desc = "CXL Accelerator Device (Type 2)";
-    dc->reset = accel_reset;
-
-    /* Override inherited Type 3 realize. */
-    pc->realize = cxl_accel_realize;
-    /* Add accelerator-only properties. */
-    device_class_set_props(dc, cxl_accel_props);
-}
-
-static const TypeInfo cxl_accel_dev_info = {
-    .name = TYPE_CXL_ACCEL,
-    .parent = TYPE_CXL_TYPE3,
-    .class_size = sizeof(struct CXLAccelClass),
-    .class_init = cxl_accel_class_init,
-    .instance_size = sizeof(CXLAccelDev),
-};
-
-static void cxl_accel_dev_registers(void)
-{
-    type_register_static(&cxl_accel_dev_info);
-}
-
-type_init(cxl_accel_dev_registers);

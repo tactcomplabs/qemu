@@ -10,15 +10,14 @@
 #ifndef CXL_DEVICE_H
 #define CXL_DEVICE_H
 
-#include "hw/cxl/cxl_component.h"
-#include "hw/pci/pci_device.h"
-#include "hw/register.h"
-#include "hw/cxl/cxl_events.h"
-/* Socket Headers */
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <errno.h>
 #include <unistd.h>
+
+#include "hw/cxl/cxl_component.h"
+#include "hw/cxl/cxl_events.h"
+#include "hw/pci/pci_device.h"
+#include "qapi/qapi-commands-cxl.h"
 
 /*
  * The following is how a CXL device's Memory Device registers are laid out.
@@ -64,28 +63,28 @@
  */
 
 #define CXL_DEVICE_CAP_HDR1_OFFSET 0x10 /* Figure 138 */
-#define CXL_DEVICE_CAP_REG_SIZE 0x10 /* 8.2.8.2 */
-#define CXL_DEVICE_CAPS_MAX 4 /* 8.2.8.2.1 + 8.2.8.5 */
-#define CXL_CAPS_SIZE \
+#define CXL_DEVICE_CAP_REG_SIZE    0x10 /* 8.2.8.2 */
+#define CXL_DEVICE_CAPS_MAX        4    /* 8.2.8.2.1 + 8.2.8.5 */
+#define CXL_CAPS_SIZE                                                          \
     (CXL_DEVICE_CAP_REG_SIZE * (CXL_DEVICE_CAPS_MAX + 1)) /* +1 for header */
 
 #define CXL_DEVICE_STATUS_REGISTERS_OFFSET 0x80 /* Read comment above */
-#define CXL_DEVICE_STATUS_REGISTERS_LENGTH 0x8 /* 8.2.8.3.1 */
+#define CXL_DEVICE_STATUS_REGISTERS_LENGTH 0x8  /* 8.2.8.3.1 */
 
-#define CXL_MAILBOX_REGISTERS_OFFSET \
+#define CXL_MAILBOX_REGISTERS_OFFSET                                           \
     (CXL_DEVICE_STATUS_REGISTERS_OFFSET + CXL_DEVICE_STATUS_REGISTERS_LENGTH)
-#define CXL_MAILBOX_REGISTERS_SIZE 0x20 /* 8.2.8.4, Figure 139 */
-#define CXL_MAILBOX_PAYLOAD_SHIFT 11
+#define CXL_MAILBOX_REGISTERS_SIZE   0x20 /* 8.2.8.4, Figure 139 */
+#define CXL_MAILBOX_PAYLOAD_SHIFT    11
 #define CXL_MAILBOX_MAX_PAYLOAD_SIZE (1 << CXL_MAILBOX_PAYLOAD_SHIFT)
-#define CXL_MAILBOX_REGISTERS_LENGTH \
+#define CXL_MAILBOX_REGISTERS_LENGTH                                           \
     (CXL_MAILBOX_REGISTERS_SIZE + CXL_MAILBOX_MAX_PAYLOAD_SIZE)
 
-#define CXL_MEMORY_DEVICE_REGISTERS_OFFSET \
+#define CXL_MEMORY_DEVICE_REGISTERS_OFFSET                                     \
     (CXL_MAILBOX_REGISTERS_OFFSET + CXL_MAILBOX_REGISTERS_LENGTH)
 #define CXL_MEMORY_DEVICE_REGISTERS_LENGTH 0x8
 
-#define CXL_MMIO_SIZE                                                   \
-    (CXL_DEVICE_CAP_REG_SIZE + CXL_DEVICE_STATUS_REGISTERS_LENGTH +     \
+#define CXL_MMIO_SIZE                                                          \
+    (CXL_DEVICE_CAP_REG_SIZE + CXL_DEVICE_STATUS_REGISTERS_LENGTH +            \
      CXL_MAILBOX_REGISTERS_LENGTH + CXL_MEMORY_DEVICE_REGISTERS_LENGTH)
 
 /* 8.2.8.4.5.1 Command Return Codes */
@@ -197,10 +196,11 @@ void cxl_device_register_init_common(CXLDeviceState *dev);
  * Documented as a 128 bit register, but 64 bit accesses and the second
  * 64 bits are currently reserved.
  */
-REG64(CXL_DEV_CAP_ARRAY, 0) /* Documented as 128 bit register but 64 byte accesses */
-    FIELD(CXL_DEV_CAP_ARRAY, CAP_ID, 0, 16)
-    FIELD(CXL_DEV_CAP_ARRAY, CAP_VERSION, 16, 8)
-    FIELD(CXL_DEV_CAP_ARRAY, CAP_COUNT, 32, 16)
+REG64(CXL_DEV_CAP_ARRAY,
+      0) /* Documented as 128 bit register but 64 byte accesses */
+FIELD(CXL_DEV_CAP_ARRAY, CAP_ID, 0, 16)
+FIELD(CXL_DEV_CAP_ARRAY, CAP_VERSION, 16, 8)
+FIELD(CXL_DEV_CAP_ARRAY, CAP_COUNT, 32, 16)
 
 void cxl_event_set_status(CXLDeviceState *cxl_dstate, CXLEventLogType log_type,
                           bool available);
@@ -220,18 +220,18 @@ void cxl_event_set_status(CXLDeviceState *cxl_dstate, CXLEventLogType log_type,
  * Here we've chosen to make it 4 dwords. The spec allows any pow2 multiple
  * access to be used for a register up to 64 bits.
  */
-#define CXL_DEVICE_CAPABILITY_HEADER_REGISTER(n, offset)  \
-    REG32(CXL_DEV_##n##_CAP_HDR0, offset)                 \
-        FIELD(CXL_DEV_##n##_CAP_HDR0, CAP_ID, 0, 16)      \
-        FIELD(CXL_DEV_##n##_CAP_HDR0, CAP_VERSION, 16, 8) \
-    REG32(CXL_DEV_##n##_CAP_HDR1, offset + 4)             \
-        FIELD(CXL_DEV_##n##_CAP_HDR1, CAP_OFFSET, 0, 32)  \
-    REG32(CXL_DEV_##n##_CAP_HDR2, offset + 8)             \
-        FIELD(CXL_DEV_##n##_CAP_HDR2, CAP_LENGTH, 0, 32)
+#define CXL_DEVICE_CAPABILITY_HEADER_REGISTER(n, offset)                       \
+    REG32(CXL_DEV_##n##_CAP_HDR0, offset)                                      \
+    FIELD(CXL_DEV_##n##_CAP_HDR0, CAP_ID, 0, 16)                               \
+    FIELD(CXL_DEV_##n##_CAP_HDR0, CAP_VERSION, 16, 8)                          \
+    REG32(CXL_DEV_##n##_CAP_HDR1, offset + 4)                                  \
+    FIELD(CXL_DEV_##n##_CAP_HDR1, CAP_OFFSET, 0, 32)                           \
+    REG32(CXL_DEV_##n##_CAP_HDR2, offset + 8)                                  \
+    FIELD(CXL_DEV_##n##_CAP_HDR2, CAP_LENGTH, 0, 32)
 
 CXL_DEVICE_CAPABILITY_HEADER_REGISTER(DEVICE_STATUS, CXL_DEVICE_CAP_HDR1_OFFSET)
-CXL_DEVICE_CAPABILITY_HEADER_REGISTER(MAILBOX, CXL_DEVICE_CAP_HDR1_OFFSET + \
-                                               CXL_DEVICE_CAP_REG_SIZE)
+CXL_DEVICE_CAPABILITY_HEADER_REGISTER(MAILBOX, CXL_DEVICE_CAP_HDR1_OFFSET +
+                                                   CXL_DEVICE_CAP_REG_SIZE)
 CXL_DEVICE_CAPABILITY_HEADER_REGISTER(MEMORY_DEVICE,
                                       CXL_DEVICE_CAP_HDR1_OFFSET +
                                           CXL_DEVICE_CAP_REG_SIZE * 2)
@@ -239,68 +239,67 @@ CXL_DEVICE_CAPABILITY_HEADER_REGISTER(MEMORY_DEVICE,
 void cxl_initialize_mailbox(CXLDeviceState *cxl_dstate);
 void cxl_process_mailbox(CXLDeviceState *cxl_dstate);
 
-#define cxl_device_cap_init(dstate, reg, cap_id, ver)                      \
-    do {                                                                   \
-        uint32_t *cap_hdrs = dstate->caps_reg_state32;                     \
-        int which = R_CXL_DEV_##reg##_CAP_HDR0;                            \
-        cap_hdrs[which] =                                                  \
-            FIELD_DP32(cap_hdrs[which], CXL_DEV_##reg##_CAP_HDR0,          \
-                       CAP_ID, cap_id);                                    \
-        cap_hdrs[which] = FIELD_DP32(                                      \
-            cap_hdrs[which], CXL_DEV_##reg##_CAP_HDR0, CAP_VERSION, ver);  \
-        cap_hdrs[which + 1] =                                              \
-            FIELD_DP32(cap_hdrs[which + 1], CXL_DEV_##reg##_CAP_HDR1,      \
-                       CAP_OFFSET, CXL_##reg##_REGISTERS_OFFSET);          \
-        cap_hdrs[which + 2] =                                              \
-            FIELD_DP32(cap_hdrs[which + 2], CXL_DEV_##reg##_CAP_HDR2,      \
-                       CAP_LENGTH, CXL_##reg##_REGISTERS_LENGTH);          \
+#define cxl_device_cap_init(dstate, reg, cap_id, ver)                          \
+    do {                                                                       \
+        uint32_t *cap_hdrs = dstate->caps_reg_state32;                         \
+        int which = R_CXL_DEV_##reg##_CAP_HDR0;                                \
+        cap_hdrs[which] = FIELD_DP32(                                          \
+            cap_hdrs[which], CXL_DEV_##reg##_CAP_HDR0, CAP_ID, cap_id);        \
+        cap_hdrs[which] = FIELD_DP32(                                          \
+            cap_hdrs[which], CXL_DEV_##reg##_CAP_HDR0, CAP_VERSION, ver);      \
+        cap_hdrs[which + 1] =                                                  \
+            FIELD_DP32(cap_hdrs[which + 1], CXL_DEV_##reg##_CAP_HDR1,          \
+                       CAP_OFFSET, CXL_##reg##_REGISTERS_OFFSET);              \
+        cap_hdrs[which + 2] =                                                  \
+            FIELD_DP32(cap_hdrs[which + 2], CXL_DEV_##reg##_CAP_HDR2,          \
+                       CAP_LENGTH, CXL_##reg##_REGISTERS_LENGTH);              \
     } while (0)
 
 /* CXL 3.0 8.2.8.3.1 Event Status Register */
 REG64(CXL_DEV_EVENT_STATUS, 0)
-    FIELD(CXL_DEV_EVENT_STATUS, EVENT_STATUS, 0, 32)
+FIELD(CXL_DEV_EVENT_STATUS, EVENT_STATUS, 0, 32)
 
 /* CXL 2.0 8.2.8.4.3 Mailbox Capabilities Register */
 REG32(CXL_DEV_MAILBOX_CAP, 0)
-    FIELD(CXL_DEV_MAILBOX_CAP, PAYLOAD_SIZE, 0, 5)
-    FIELD(CXL_DEV_MAILBOX_CAP, INT_CAP, 5, 1)
-    FIELD(CXL_DEV_MAILBOX_CAP, BG_INT_CAP, 6, 1)
-    FIELD(CXL_DEV_MAILBOX_CAP, MSI_N, 7, 4)
+FIELD(CXL_DEV_MAILBOX_CAP, PAYLOAD_SIZE, 0, 5)
+FIELD(CXL_DEV_MAILBOX_CAP, INT_CAP, 5, 1)
+FIELD(CXL_DEV_MAILBOX_CAP, BG_INT_CAP, 6, 1)
+FIELD(CXL_DEV_MAILBOX_CAP, MSI_N, 7, 4)
 
 /* CXL 2.0 8.2.8.4.4 Mailbox Control Register */
 REG32(CXL_DEV_MAILBOX_CTRL, 4)
-    FIELD(CXL_DEV_MAILBOX_CTRL, DOORBELL, 0, 1)
-    FIELD(CXL_DEV_MAILBOX_CTRL, INT_EN, 1, 1)
-    FIELD(CXL_DEV_MAILBOX_CTRL, BG_INT_EN, 2, 1)
+FIELD(CXL_DEV_MAILBOX_CTRL, DOORBELL, 0, 1)
+FIELD(CXL_DEV_MAILBOX_CTRL, INT_EN, 1, 1)
+FIELD(CXL_DEV_MAILBOX_CTRL, BG_INT_EN, 2, 1)
 
 /* CXL 2.0 8.2.8.4.5 Command Register */
 REG64(CXL_DEV_MAILBOX_CMD, 8)
-    FIELD(CXL_DEV_MAILBOX_CMD, COMMAND, 0, 8)
-    FIELD(CXL_DEV_MAILBOX_CMD, COMMAND_SET, 8, 8)
-    FIELD(CXL_DEV_MAILBOX_CMD, LENGTH, 16, 20)
+FIELD(CXL_DEV_MAILBOX_CMD, COMMAND, 0, 8)
+FIELD(CXL_DEV_MAILBOX_CMD, COMMAND_SET, 8, 8)
+FIELD(CXL_DEV_MAILBOX_CMD, LENGTH, 16, 20)
 
 /* CXL 2.0 8.2.8.4.6 Mailbox Status Register */
 REG64(CXL_DEV_MAILBOX_STS, 0x10)
-    FIELD(CXL_DEV_MAILBOX_STS, BG_OP, 0, 1)
-    FIELD(CXL_DEV_MAILBOX_STS, ERRNO, 32, 16)
-    FIELD(CXL_DEV_MAILBOX_STS, VENDOR_ERRNO, 48, 16)
+FIELD(CXL_DEV_MAILBOX_STS, BG_OP, 0, 1)
+FIELD(CXL_DEV_MAILBOX_STS, ERRNO, 32, 16)
+FIELD(CXL_DEV_MAILBOX_STS, VENDOR_ERRNO, 48, 16)
 
 /* CXL 2.0 8.2.8.4.7 Background Command Status Register */
 REG64(CXL_DEV_BG_CMD_STS, 0x18)
-    FIELD(CXL_DEV_BG_CMD_STS, OP, 0, 16)
-    FIELD(CXL_DEV_BG_CMD_STS, PERCENTAGE_COMP, 16, 7)
-    FIELD(CXL_DEV_BG_CMD_STS, RET_CODE, 32, 16)
-    FIELD(CXL_DEV_BG_CMD_STS, VENDOR_RET_CODE, 48, 16)
+FIELD(CXL_DEV_BG_CMD_STS, OP, 0, 16)
+FIELD(CXL_DEV_BG_CMD_STS, PERCENTAGE_COMP, 16, 7)
+FIELD(CXL_DEV_BG_CMD_STS, RET_CODE, 32, 16)
+FIELD(CXL_DEV_BG_CMD_STS, VENDOR_RET_CODE, 48, 16)
 
 /* CXL 2.0 8.2.8.4.8 Command Payload Registers */
 REG32(CXL_DEV_CMD_PAYLOAD, 0x20)
 
 REG64(CXL_MEM_DEV_STS, 0)
-    FIELD(CXL_MEM_DEV_STS, FATAL, 0, 1)
-    FIELD(CXL_MEM_DEV_STS, FW_HALT, 1, 1)
-    FIELD(CXL_MEM_DEV_STS, MEDIA_STATUS, 2, 2)
-    FIELD(CXL_MEM_DEV_STS, MBOX_READY, 4, 1)
-    FIELD(CXL_MEM_DEV_STS, RESET_NEEDED, 5, 3)
+FIELD(CXL_MEM_DEV_STS, FATAL, 0, 1)
+FIELD(CXL_MEM_DEV_STS, FW_HALT, 1, 1)
+FIELD(CXL_MEM_DEV_STS, MEDIA_STATUS, 2, 2)
+FIELD(CXL_MEM_DEV_STS, MBOX_READY, 4, 1)
+FIELD(CXL_MEM_DEV_STS, RESET_NEEDED, 5, 3)
 
 typedef struct CXLError {
     QTAILQ_ENTRY(CXLError) node;
@@ -321,6 +320,12 @@ typedef struct CXLPoison {
 
 typedef QLIST_HEAD(, CXLPoison) CXLPoisonList;
 #define CXL_POISON_LIST_LIMIT 256
+
+/* Does this QEMU device represent a CXL Host or CXL device? */
+typedef enum CXLAccelSocketRole {
+    CXL_ACCEL_SOCKET_ROLE_HOST,
+    CXL_ACCEL_SOCKET_ROLE_DEVICE,
+} CXLAccelSocketRole;
 
 struct CXLType3Dev {
     /* Private */
@@ -350,13 +355,6 @@ struct CXLType3Dev {
     unsigned int poison_list_cnt;
     bool poison_list_overflowed;
     uint64_t poison_list_overflow_ts;
-
-    /* Socket Fields */
-    int listen_fd;
-    int sockfd;
-    struct sockaddr_un addr;
-    char *socket_path;
-    bool socket_server;
 };
 
 #define TYPE_CXL_TYPE3 "cxl-type3"
@@ -373,24 +371,157 @@ struct CXLType3Class {
                         uint64_t offset);
     void (*set_lsa)(CXLType3Dev *ct3d, const void *buf, uint64_t size,
                     uint64_t offset);
-    bool (*set_cacheline)(CXLType3Dev *ct3d, uint64_t dpa_offset, uint8_t *data);
+    bool (*set_cacheline)(CXLType3Dev *ct3d, uint64_t dpa_offset,
+                          uint8_t *data);
 };
 
 /*
  * Accel devices are a type3 device but with additional functionality.
  */
-struct CXLAccelDev {
-    /* Private: Must be first */
-    CXLType3Dev parent_obj;
-};
 
-struct CXLAccelClass {
-    /* Private: Must be first */
-    CXLType3Class parent_class;
+/* Dimensions for headers and payloads */
+#define CXL_ACCEL_SOCKET_HDR_SIZE    9
+#define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) /* 64 KB */
+#define CXL_ACCEL_SOCKET_MAX_FRAME_SIZE                                        \
+    (CXL_ACCEL_SOCKET_HDR_SIZE + CXL_ACCEL_SOCKET_MAX_PAYLOAD)
+
+/*
+ * Fixed 9-byte wire header. Always transmitted first.
+ * Followed immediately by `payload_len` bytes of cache line data.
+ *
+ * Field validity by opcode:
+ *   opcode      — always valid
+ *   tag         — always valid (echoed in COMPLETION to match request)
+ *   line_idx    — always valid (echoed in COMPLETION)
+ *   status      — valid only in COMPLETION; set to 0x00 in requests
+ *   payload_len — always valid; always 0 or CACHE_LINE_SIZE
+ */
+typedef struct cxl_accel_msg_hdr {
+    uint8_t opcode;       /* OP_READ / OP_WRITE / OP_COMPLETION         */
+    uint8_t tag;          /* request tag, echoed in completion [0-255]  */
+    uint8_t status;       /* STATUS_OK / STATUS_ERR_* (completion only) */
+    uint16_t line_idx;    /* cache line index                           */
+    uint32_t payload_len; /* 0 or CXL_ACCEL_MAX_PAYLOAD                 */
+} __attribute__((packed)) cxl_accel_msg_hdr;
+
+typedef struct cxl_accel_msg {
+    struct cxl_accel_msg_hdr hdr;
+    uint8_t
+        data[CXL_ACCEL_SOCKET_MAX_PAYLOAD]; /* valid iff hdr.payload_len > 0 */
+} cxl_accel_msg;
+
+/* Opcodes */
+#define OP_READ       0x00
+#define OP_WRITE      0x01
+#define OP_COMPLETION 0x02
+
+/* Status codes for OP_COMPLETION */
+#define STATUS_OK      0x00
+#define STATUS_ERR_OOB 0x01 /* line_idx out of bounds */
+#define STATUS_ERR_IO  0x02 /* internal device error  */
+
+struct CXLAccelDev {
+    /* private */
+    CXLType3Dev parent_obj;
+
+    int listen_fd;
+    int sockfd;
+    struct sockaddr_un addr;
+    char *socket_path;
+    char *socket_role_str;
+    CXLAccelSocketRole socket_role;
+    bool peer_connected;
+    bool connect_pending;
+    size_t rx_len;
+    uint8_t rx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+    size_t tx_len;
+    size_t tx_pos;
+    uint8_t tx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+
+    /*
+     * Result of the most recently processed OP_COMPLETION carrying a
+     * payload (i.e. a read completion). Set by cxl_accel_handle_frame() as a
+     * side effect of handling any such completion.
+     */
+    uint8_t last_completion_status;
+    uint64_t last_completion_first8;
+
+    /* Device-role reconnect state; stays NULL/0 for the host role */
+    QEMUTimer *reconnect_timer;
+    unsigned int reconnect_attempts;
 };
 
 #define TYPE_CXL_ACCEL "cxl-accel"
 OBJECT_DECLARE_TYPE(CXLAccelDev, CXLAccelClass, CXL_ACCEL)
+
+struct CXLAccelClass {
+    /* Private: Must be first */
+    CXLType3Class parent_class;
+
+    /* public */
+    uint64_t (*get_lsa_size)(CXLAccelDev *ct2d);
+
+    uint64_t (*get_lsa)(CXLAccelDev *ct2d, void *buf, uint64_t size,
+                        uint64_t offset);
+    void (*set_lsa)(CXLAccelDev *ct2d, const void *buf, uint64_t size,
+                    uint64_t offset);
+    bool (*set_cacheline)(CXLAccelDev *ct2d, uint64_t dpa_offset,
+                          uint8_t *data);
+};
+
+/*
+ * Function declarations for cxl_type3.c
+ * Move here, so that cxl_type2.c can look like
+ *  void my_func(CXLAccelDev *ct2d) {
+ *      my_func(ct2d->parent_dev);
+ *      // do Type-2 specific stuff here
+ *  }
+ * instead of copying the entire definition
+ */
+int ct3_build_cdat_entries_for_mr(CDATSubHeader **cdat_table, int dsmad_handle,
+                                  MemoryRegion *mr, bool is_pmem,
+                                  uint64_t dpa_base);
+int ct3_build_cdat_table(CDATSubHeader ***cdat_table, void *priv);
+void ct3_free_cdat_table(CDATSubHeader **cdat_table, int num, void *priv);
+uint32_t ct3d_config_read(PCIDevice *pci_dev, uint32_t addr, int size);
+void ct3d_config_write(PCIDevice *pci_dev, uint32_t addr, uint32_t val,
+                       int size);
+void hdm_decoder_commit(CXLType3Dev *ct3d, int which);
+void hdm_decoder_uncommit(CXLType3Dev *ct3d, int which);
+int qmp_uncor_err_to_cxl(CxlUncorErrorType qmp_err);
+int qmp_cor_err_to_cxl(CxlCorErrorType qmp_err);
+void ct3d_reg_write(void *opaque, hwaddr offset, uint64_t value, unsigned size);
+bool cxl_setup_memory(CXLType3Dev *ct3d, Error **errp);
+void ct3_realize(PCIDevice *pci_dev, Error **errp);
+void ct3_exit(PCIDevice *pci_dev);
+bool cxl_type3_dpa(CXLType3Dev *ct3d, hwaddr host_addr, uint64_t *dpa);
+int cxl_type3_hpa_to_as_and_dpa(CXLType3Dev *ct3d, hwaddr host_addr,
+                                unsigned int size, AddressSpace **as,
+                                uint64_t *dpa_offset);
+void ct3d_reset(DeviceState *dev);
+bool set_cacheline(CXLType3Dev *ct3d, uint64_t dpa_offset, uint8_t *data);
+uint64_t get_lsa_size(CXLType3Dev *ct3d);
+void validate_lsa_access(MemoryRegion *mr, uint64_t size, uint64_t offset);
+uint64_t get_lsa(CXLType3Dev *ct3d, void *buf, uint64_t size, uint64_t offset);
+void set_lsa(CXLType3Dev *ct3d, const void *buf, uint64_t size,
+             uint64_t offset);
+void cxl_assign_event_header(CXLEventRecordHdr *hdr, const QemuUUID *uuid,
+                             uint32_t flags, uint8_t length,
+                             uint64_t timestamp);
+int ct3d_qmp_cxl_event_log_enc(CxlEventLog log);
+void ct3_class_init(ObjectClass *oc, void *data);
+void ct3d_registers(void);
+
+/*
+ * Function declarations for cxl_type2.c, exported so that
+ * hw/mem/cxl_type2_test.c (the cxl-accel-test QOM subclass used only by
+ * tests/qtest/cxl-type2-test.c) can drive them without duplicating logic.
+ */
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len);
+bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
+                               const uint8_t *data);
+bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
+                              uint8_t *data);
 
 MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
                            unsigned size, MemTxAttrs attrs);
@@ -403,8 +534,7 @@ void cxl_event_init(CXLDeviceState *cxlds, int start_msg_num);
 bool cxl_event_insert(CXLDeviceState *cxlds, CXLEventLogType log_type,
                       CXLEventRecordRaw *event);
 CXLRetCode cxl_event_get_records(CXLDeviceState *cxlds, CXLGetEventPayload *pl,
-                                 uint8_t log_type, int max_recs,
-                                 uint16_t *len);
+                                 uint8_t log_type, int max_recs, uint16_t *len);
 CXLRetCode cxl_event_clear_records(CXLDeviceState *cxlds,
                                    CXLClearEventPayload *pl);
 
