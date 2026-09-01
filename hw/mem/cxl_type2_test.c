@@ -35,14 +35,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(CXLAccelTestDev, CXL_ACCEL_TEST)
  * not-yet-implemented MMIO-forwarding path), so this is the injected
  * "first speaker" used to start the round-trip.
  */
-static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint16_t line_idx)
+static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
+                                     uint32_t len)
 {
     struct cxl_accel_msg_hdr req = {
         .opcode = OP_READ,
         .tag = 1, /* TODO: Find some way to create unique transaction IDs */
-        .line_idx = line_idx,
         .status = 0,
-        .payload_len = 0,
+        .offset = offset,
+        .len = len,
     };
 
     if (!ct2d->peer_connected || ct2d->sockfd < 0) {
@@ -60,7 +61,7 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint16_t line_idx)
     }
 
     memcpy(ct2d->tx_scratch, &req, sizeof(req));
-    trace_cxl_accel_read_request_sent(req.tag, req.line_idx);
+    trace_cxl_accel_read_request_sent(req.tag, offset, len);
     cxl_accel_queue_tx(ct2d, 0);
 }
 
@@ -70,14 +71,15 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint16_t line_idx)
  * device's own memory) so the test can check the peer stored exactly
  * those bytes. Otherwise mirrors cxl_accel_test_send_read.
  */
-static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint16_t line_idx)
+static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
+                                      uint32_t len)
 {
     struct cxl_accel_msg_hdr hdr = {
         .opcode = OP_WRITE,
         .tag = 1,
-        .line_idx = line_idx,
         .status = 0,
-        .payload_len = CXL_ACCEL_SOCKET_MAX_PAYLOAD,
+        .offset = offset,
+        .len = len,
     };
     uint64_t first8;
 
@@ -101,7 +103,7 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint16_t line_idx)
            CXL_ACCEL_SOCKET_MAX_PAYLOAD);
 
     memset(&first8, SEED_BYTE, sizeof(first8));
-    trace_cxl_accel_write_request_sent(hdr.tag, hdr.line_idx, first8);
+    trace_cxl_accel_write_request_sent(hdr.tag, offset, len, first8);
     cxl_accel_queue_tx(ct2d, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
 }
 
@@ -116,6 +118,7 @@ static void cxl_accel_test_set_seed_line(Object *obj, Visitor *v,
 {
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
     uint16_t line;
+    uint64_t offset;
 
     if (!visit_type_uint16(v, name, &line, errp)) {
         return;
@@ -123,7 +126,8 @@ static void cxl_accel_test_set_seed_line(Object *obj, Visitor *v,
 
     g_autofree uint8_t *buf = g_malloc(CXL_ACCEL_SOCKET_MAX_PAYLOAD);
     memset(buf, SEED_BYTE, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
-    if (!cxl_accel_write_cacheline(ct2d, line, buf)) {
+    offset = CXL_ACCEL_SOCKET_MAX_PAYLOAD * line;
+    if (!cxl_accel_write_mem(ct2d, offset, CXL_ACCEL_SOCKET_MAX_PAYLOAD, buf)) {
         warn_report("cxl-accel-test: failed to seed line %u", line);
     }
 }
@@ -138,12 +142,12 @@ static void cxl_accel_test_set_read_line(Object *obj, Visitor *v,
 {
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
     uint16_t line;
-
     if (!visit_type_uint16(v, name, &line, errp)) {
         return;
     }
 
-    cxl_accel_test_send_read(ct2d, line);
+    uint64_t offset = line * CXL_ACCEL_SOCKET_MAX_PAYLOAD;
+    cxl_accel_test_send_read(ct2d, offset, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
 }
 
 /*
@@ -156,12 +160,12 @@ static void cxl_accel_test_set_write_line(Object *obj, Visitor *v,
 {
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
     uint16_t line;
-
     if (!visit_type_uint16(v, name, &line, errp)) {
         return;
     }
 
-    cxl_accel_test_send_write(ct2d, line);
+    uint64_t offset = line * CXL_ACCEL_SOCKET_MAX_PAYLOAD;
+    cxl_accel_test_send_write(ct2d, offset, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
 }
 
 /*
@@ -214,14 +218,16 @@ static void cxl_accel_test_set_verify_line(Object *obj, Visitor *v,
     CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
     uint16_t line;
+    uint64_t offset;
     g_autofree uint8_t *buf = NULL;
 
     if (!visit_type_uint16(v, name, &line, errp)) {
         return;
     }
 
+    offset = CXL_ACCEL_SOCKET_MAX_PAYLOAD * line;
     buf = g_malloc(CXL_ACCEL_SOCKET_MAX_PAYLOAD);
-    if (!cxl_accel_read_cacheline(ct2d, line, buf)) {
+    if (!cxl_accel_read_mem(ct2d, offset, CXL_ACCEL_SOCKET_MAX_PAYLOAD, buf)) {
         warn_report("cxl-accel-test: failed to verify line %u", line);
         return;
     }

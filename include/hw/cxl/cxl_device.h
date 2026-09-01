@@ -380,28 +380,37 @@ struct CXLType3Class {
  */
 
 /* Dimensions for headers and payloads */
-#define CXL_ACCEL_SOCKET_HDR_SIZE    9
-#define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) /* 64 KB */
+#define CXL_ACCEL_SOCKET_HDR_SIZE    15
+#define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) /* 64 KB; largest single op */
 #define CXL_ACCEL_SOCKET_MAX_FRAME_SIZE                                        \
     (CXL_ACCEL_SOCKET_HDR_SIZE + CXL_ACCEL_SOCKET_MAX_PAYLOAD)
 
 /*
- * Fixed 9-byte wire header. Always transmitted first.
- * Followed immediately by `payload_len` bytes of cache line data.
+ * Fixed 15-byte wire header. Always transmitted first.
+ * Followed immediately by `len` bytes of data, if any (see below).
  *
  * Field validity by opcode:
- *   opcode      — always valid
- *   tag         — always valid (echoed in COMPLETION to match request)
- *   line_idx    — always valid (echoed in COMPLETION)
- *   status      — valid only in COMPLETION; set to 0x00 in requests
- *   payload_len — always valid; always 0 or CACHE_LINE_SIZE
+ *   opcode  — always valid
+ *   tag     — always valid (echoed in COMPLETION to match request)
+ *   status  — valid only in COMPLETION; set to 0x00 in requests
+ *   offset  — DPA byte offset; always valid (echoed in COMPLETION)
+ *   len     — size in bytes of the memory operation being requested or
+ *             completed; always valid (echoed in COMPLETION)
+ *
+ * Whether `len` bytes of payload are actually attached to this frame
+ * depends on the opcode:
+ *   OP_READ       — never attached (len is the requested read size, but a
+ *                   read request carries no data of its own)
+ *   OP_WRITE      — always attached (len bytes to be written)
+ *   OP_COMPLETION — attached iff len > 0 (a successful read's result data;
+ *                   a write-ack or a failed op carries len == 0)
  */
 typedef struct cxl_accel_msg_hdr {
-    uint8_t opcode;       /* OP_READ / OP_WRITE / OP_COMPLETION         */
-    uint8_t tag;          /* request tag, echoed in completion [0-255]  */
-    uint8_t status;       /* STATUS_OK / STATUS_ERR_* (completion only) */
-    uint16_t line_idx;    /* cache line index                           */
-    uint32_t payload_len; /* 0 or CXL_ACCEL_MAX_PAYLOAD                 */
+    uint8_t opcode;  /* OP_READ / OP_WRITE / OP_COMPLETION         */
+    uint8_t tag;     /* request tag, echoed in completion [0-255]  */
+    uint8_t status;  /* STATUS_OK / STATUS_ERR_* (completion only) */
+    uint64_t offset; /* DPA byte offset of the memory operation    */
+    uint32_t len;    /* size in bytes */
 } __attribute__((packed)) cxl_accel_msg_hdr;
 
 typedef struct cxl_accel_msg {
@@ -417,8 +426,8 @@ typedef struct cxl_accel_msg {
 
 /* Status codes for OP_COMPLETION */
 #define STATUS_OK      0x00
-#define STATUS_ERR_OOB 0x01 /* line_idx out of bounds */
-#define STATUS_ERR_IO  0x02 /* internal device error  */
+#define STATUS_ERR_OOB 0x01 /* offset/len out of bounds */
+#define STATUS_ERR_IO  0x02 /* internal device error    */
 
 struct CXLAccelDev {
     /* private */
@@ -529,11 +538,11 @@ void ct3d_registers(void);
  * hw/mem/cxl_type2_test.c (the cxl-accel-test QOM subclass used only by
  * tests/qtest/cxl-type2-test.c) can drive them without duplicating logic.
  */
-void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len);
-bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
-                               const uint8_t *data);
-bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
-                              uint8_t *data);
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t len);
+bool cxl_accel_write_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
+                         const uint8_t *data);
+bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
+                        uint8_t *data);
 
 MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
                            unsigned size, MemTxAttrs attrs);

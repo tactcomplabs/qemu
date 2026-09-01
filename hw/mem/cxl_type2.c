@@ -18,6 +18,10 @@
 
 #define DWORD_BYTE 4
 
+/* Safety net to ensure that size macro isn't stale */
+QEMU_BUILD_BUG_ON(sizeof(struct cxl_accel_msg_hdr) !=
+                  CXL_ACCEL_SOCKET_HDR_SIZE);
+
 /* Default CDAT entries for a memory region */
 enum {
     CT3_CDAT_DSMAS,
@@ -248,7 +252,7 @@ typedef struct CXLAccelTxFrame {
 } CXLAccelTxFrame;
 
 /*
- * Drop all queued-but-unsent frames and reset the in-progress send offset.
+ * Drop all queued frames and reset the in-progress send offset.
  * g_queue_clear_full() would do this in one call, but it isn't available
  * until glib 2.60 and QEMU's minimum is 2.56.
  */
@@ -316,37 +320,30 @@ static bool cxl_accel_frame_ready(const struct cxl_accel_msg_hdr *hdr,
 {
     switch (hdr->opcode) {
     case OP_READ:
-        /* Reads carry no payload, so just check that payload_len == 0 */
-        if (hdr->payload_len != 0) {
+        /* Ensure requested read length is valid (no empty reads) */
+        if (hdr->len == 0 || hdr->len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
             return false;
         }
-        /* Frame is ready and only contains the flyweight header */
         *frame_len = sizeof(*hdr);
         return true;
 
     case OP_WRITE:
-        /* Only allow writes at the granularity of a single cache line */
-        if (hdr->payload_len != CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+        /* Ensure write payload length is valid (no empty writes) */
+        if (hdr->len == 0 || hdr->len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
             return false;
         }
-        /* Frame is ready and contains both header and cache line */
-        *frame_len = sizeof(*hdr) + hdr->payload_len;
+        *frame_len = sizeof(*hdr) + hdr->len;
         return true;
 
     case OP_COMPLETION:
         /*
-         * TODO: Decide what operations necessitate a completion
-         * Right now, we have:
-         * OP_READ: completion has cache line => payload_len ==
-         * CXL_ACCEL_SOCKET_MAX_PAYLOAD
-         * OP_WRITE: completion just returns status => payload_len == 0
+         * Ensure length isn't too big
+         * hdr->len == 0 is permissible (write completion),
          */
-        if (hdr->payload_len != 0 &&
-            hdr->payload_len != CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+        if (hdr->len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
             return false;
         }
-        /* Frame is ready and has operation-dependent size */
-        *frame_len = sizeof(*hdr) + hdr->payload_len;
+        *frame_len = sizeof(*hdr) + hdr->len;
         return true;
 
     default:
@@ -367,14 +364,17 @@ static void cxl_accel_consume_rx(CXLAccelDev *ct2d, size_t len)
 }
 
 /*
- * Determine guest address space and starting offset
- * The underlying memory region (volative/permanent) is determined by dpa_offset
+ * Determine guest address space and starting offset for a [dpa_offset,
+ * dpa_offset + len) access. The underlying memory region
+ * (volatile/permanent) is determined by dpa_offset.
  */
-static bool cxl_accel_line_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
-                                 AddressSpace **as, uint64_t *as_offset)
+static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
+                                uint32_t len, AddressSpace **as,
+                                uint64_t *as_offset)
 {
     MemoryRegion *vmr = NULL, *pmr = NULL;
     CXLType3Dev *parent = &ct2d->parent_obj;
+    uint64_t vmem_size;
 
     if (parent->hostvmem) {
         vmr = host_memory_backend_get_memory(parent->hostvmem);
@@ -391,63 +391,71 @@ static bool cxl_accel_line_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
      * TODO: For CXL Type 3 devices, this function takes in the host address
      * H2D address translation is done by cxl_type3_dpa()
      * For now, assume an identity mapping for address translation
-     * If we're sticking with line_idx in the payload, then our device address
-     * is dpa_offset = line_idx * CXL_ACCEL_SOCKET_MAX_PAYLOAD
      */
 
-    /* Out of bounds read */
-    if (dpa_offset + CXL_ACCEL_SOCKET_MAX_PAYLOAD >
-        parent->cxl_dstate.mem_size) {
+    /* Check that transaction is nontrivial and not OOB
+     * NOTE: dpa_offset + len < dpa_offset checks if the LHS overflows uint64_t
+     * Do not consolidate the first two statements into len <= 0
+     */
+    if (len == 0 || dpa_offset + len < dpa_offset ||
+        dpa_offset + len > parent->cxl_dstate.mem_size) {
         return false;
     }
 
-    /* Attach volative/permanent memdev depending on device offset */
-    if (vmr) {
-        if (dpa_offset < memory_region_size(vmr)) {
-            *as = &parent->hostvmem_as;
-        } else {
-            *as = &parent->hostpmem_as;
-            dpa_offset -= memory_region_size(vmr);
-        }
-    } else {
+    if (!vmr) {
         *as = &parent->hostpmem_as;
+        *as_offset = dpa_offset;
+        return true;
     }
 
-    *as_offset = dpa_offset;
-    return true;
+    /*
+     * Attach volatile/permanent memdev depending on device offset. A range
+     * straddling the boundary between the two isn't supported.
+     */
+    vmem_size = memory_region_size(vmr);
+    if (dpa_offset + len <= vmem_size) {
+        *as = &parent->hostvmem_as;
+        *as_offset = dpa_offset;
+        return true;
+    }
+    if (dpa_offset >= vmem_size) {
+        *as = &parent->hostpmem_as;
+        *as_offset = dpa_offset - vmem_size;
+        return true;
+    }
+    return false;
 }
 
-/* Read a cache line from the current device's MMIO region */
-bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
-                              uint8_t *data)
+/* Read len bytes at dpa_offset from the current device's address region */
+bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
+                        uint8_t *data)
 {
     AddressSpace *as;
     uint64_t as_offset;
-    uint64_t dpa_offset = (uint64_t)line_idx * CXL_ACCEL_SOCKET_MAX_PAYLOAD;
 
-    if (!cxl_accel_line_to_as(ct2d, dpa_offset, &as, &as_offset)) {
+    if (!cxl_accel_dpa_to_as(ct2d, dpa_offset, len, &as, &as_offset)) {
         return false;
     }
 
     /* TODO: Should there be any difference between D2H and H2D reads? */
     return address_space_read(as, as_offset, MEMTXATTRS_UNSPECIFIED, data,
-                              CXL_ACCEL_SOCKET_MAX_PAYLOAD) == MEMTX_OK;
+                              len) == MEMTX_OK;
 }
 
-/* Write the cache line present in data to current device's MMIO region */
-bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
-                               const uint8_t *data)
+/* Write len bytes of data to dpa_offset in the current device's address region
+ */
+bool cxl_accel_write_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
+                         const uint8_t *data)
 {
     AddressSpace *as;
     uint64_t as_offset;
-    uint64_t dpa_offset = (uint64_t)line_idx * CXL_ACCEL_SOCKET_MAX_PAYLOAD;
 
-    if (!cxl_accel_line_to_as(ct2d, dpa_offset, &as, &as_offset)) {
+    if (!cxl_accel_dpa_to_as(ct2d, dpa_offset, len, &as, &as_offset)) {
         return false;
     }
 
     return address_space_write(as, as_offset, MEMTXATTRS_UNSPECIFIED, data,
-                               CXL_ACCEL_SOCKET_MAX_PAYLOAD) == MEMTX_OK;
+                               len) == MEMTX_OK;
 }
 
 /*
@@ -461,67 +469,59 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
     struct cxl_accel_msg_hdr rsp = {
         .opcode = OP_COMPLETION,
         .tag = hdr->tag,
-        .line_idx = hdr->line_idx,
+        .offset = hdr->offset,
         .status = STATUS_OK,
-        .payload_len = 0,
+        .len = 0,
     };
 
     switch (hdr->opcode) {
     case OP_READ:
-        if (hdr->payload_len != 0) {
-            return false; /* protocol error */
-        }
-
-        trace_cxl_accel_frame_read(hdr->tag, hdr->line_idx);
-        rsp.payload_len = CXL_ACCEL_SOCKET_MAX_PAYLOAD;
-        if (!cxl_accel_read_cacheline(ct2d, hdr->line_idx,
-                                      ct2d->tx_scratch + sizeof(rsp))) {
+        trace_cxl_accel_frame_read(hdr->tag, hdr->offset, hdr->len);
+        rsp.len = hdr->len;
+        if (!cxl_accel_read_mem(ct2d, hdr->offset, hdr->len,
+                                ct2d->tx_scratch + sizeof(rsp))) {
             rsp.status = STATUS_ERR_IO;
-            rsp.payload_len = 0;
+            rsp.len = 0;
         }
         break;
 
     case OP_WRITE:
-        if (hdr->payload_len != CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
-            return false; /* protocol error */
-        }
-
-        trace_cxl_accel_frame_write(hdr->tag, hdr->line_idx);
-        if (!cxl_accel_write_cacheline(ct2d, hdr->line_idx, payload)) {
+        trace_cxl_accel_frame_write(hdr->tag, hdr->offset, hdr->len);
+        if (!cxl_accel_write_mem(ct2d, hdr->offset, hdr->len, payload)) {
             rsp.status = STATUS_ERR_IO;
         }
         break;
 
     case OP_COMPLETION:
-        if (hdr->payload_len != 0) {
+        if (hdr->len != 0) {
             /*
              * TODO: Where should the results of a read completion go?
-             * For now, write into the host's memory at the same line index
-             * We also stash the completion status and first eight bytes into
-             * the device struct. This is helpful for testing purposes, to
-             * ensure that the result is what we expect. TBD on whether we keep
-             * both of these behaviors in future iterations
+             * For now, write into the host's memory at the same offset.
+             * We also stash the completion status and first eight bytes
+             * (or fewer, if len < 8) into the device struct. This is
+             * helpful for testing purposes, to ensure that the result is
+             * what we expect. TBD on whether we keep both of these
+             * behaviors in future iterations
              */
-
             uint64_t first8 = 0;
 
-            memcpy(&first8, payload, sizeof(first8));
+            memcpy(&first8, payload, MIN(hdr->len, sizeof(first8)));
             ct2d->last_completion_status = hdr->status;
             ct2d->last_completion_first8 = first8;
-            trace_cxl_accel_read_completion_ack(hdr->tag, hdr->line_idx,
-                                                hdr->payload_len);
-            trace_cxl_accel_read_completion_data(hdr->tag, hdr->line_idx,
+            trace_cxl_accel_read_completion_ack(hdr->tag, hdr->offset,
+                                                hdr->len);
+            trace_cxl_accel_read_completion_data(hdr->tag, hdr->offset,
                                                  hdr->status, first8);
 
-            if (!cxl_accel_write_cacheline(ct2d, hdr->line_idx, payload)) {
-                warn_report("cxl-accel: failed to store read completion for "
-                            "line %u",
-                            hdr->line_idx);
+            if (!cxl_accel_write_mem(ct2d, hdr->offset, hdr->len, payload)) {
+                warn_report("cxl-accel: failed to store read completion at "
+                            "offset %" PRIu64,
+                            hdr->offset);
             }
         } else {
             /* Write completions have no payload, just log an ack */
-            trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->line_idx,
-                                                  hdr->payload_len);
+            trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->offset,
+                                                  hdr->len);
         }
         return true; /* no work needed */
 
@@ -531,9 +531,8 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
 
     /* Write the completion packet to the scratchpad and add to queue */
     memcpy(ct2d->tx_scratch, &rsp, sizeof(rsp));
-    trace_cxl_accel_completion_sent(rsp.tag, rsp.line_idx, rsp.status,
-                                    rsp.payload_len);
-    cxl_accel_queue_tx(ct2d, rsp.payload_len);
+    trace_cxl_accel_completion_sent(rsp.tag, rsp.offset, rsp.status, rsp.len);
+    cxl_accel_queue_tx(ct2d, rsp.len);
     return true;
 }
 
@@ -724,19 +723,23 @@ static void cxl_accel_write_cb(void *opaque)
     }
 }
 
-/* Add frame to the transmit queue */
-void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len)
+/*
+ * Add frame to the transmit queue. `len` is the number of payload bytes
+ * already written into tx_scratch following the header. This is used to
+ * fill in the frame's data field. Note that len does NOT include the size of
+ * the cxl_accel_msg_hdr struct
+ */
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t len)
 {
-    size_t len = sizeof(struct cxl_accel_msg_hdr) + payload_len;
+    assert(len <= CXL_ACCEL_SOCKET_MAX_PAYLOAD); /* no buffer overflow */
+    assert(ct2d->sockfd >= 0);                   /* socket exists */
+
+    size_t frame_len = sizeof(struct cxl_accel_msg_hdr) + len;
     CXLAccelTxFrame *frame;
 
-    assert(payload_len <=
-           CXL_ACCEL_SOCKET_MAX_PAYLOAD); /* no buffer overflow */
-    assert(ct2d->sockfd >= 0);            /* socket exists */
-
-    frame = g_malloc(sizeof(*frame) + len);
-    frame->len = len;
-    memcpy(frame->data, ct2d->tx_scratch, len);
+    frame = g_malloc(sizeof(*frame) + frame_len);
+    frame->len = frame_len;
+    memcpy(frame->data, ct2d->tx_scratch, frame_len);
     g_queue_push_tail(&ct2d->tx_queue, frame);
 
     cxl_accel_rearm_socket(ct2d);
