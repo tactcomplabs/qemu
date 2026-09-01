@@ -434,14 +434,26 @@ struct CXLAccelDev {
     bool connect_pending;
     size_t rx_len;
     uint8_t rx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
-    size_t tx_len;
-    size_t tx_pos;
-    uint8_t tx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+
+    /*
+     * Outbound frames awaiting transmission, in FIFO order. A queue (rather
+     * than a single buffer) is needed because more than one frame can
+     * become ready to send before write_cb() finishes draining the
+     * previous one (e.g. this side owes the peer a completion while also
+     * wanting to initiate its own request); Contains heap-allocated
+     * CXLAccelTxFrame* (see cxl_type2.c).
+     */
+    GQueue tx_queue;
+    size_t tx_pos; /* bytes of the head frame already sent */
+
+    /* Scratchpad for composing frames before adding to tx_queue */
+    uint8_t tx_scratch[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
 
     /*
      * Result of the most recently processed OP_COMPLETION carrying a
      * payload (i.e. a read completion). Set by cxl_accel_handle_frame() as a
-     * side effect of handling any such completion.
+     * side effect of handling any such completion. This is used for solely for
+     * test purposes and may be removed if the test infrastructure changes.
      */
     uint8_t last_completion_status;
     uint64_t last_completion_first8;

@@ -238,6 +238,31 @@ static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp);
 static void cxl_accel_reconnect_timer_cb(void *opaque);
 
 /*
+ * One heap-allocated outbound frame, sized to its actual header+payload
+ * length rather than the fixed max, so idle entries in tx_queue don't each
+ * cost CXL_ACCEL_SOCKET_MAX_FRAME_SIZE bytes.
+ */
+typedef struct CXLAccelTxFrame {
+    size_t len;
+    uint8_t data[];
+} CXLAccelTxFrame;
+
+/*
+ * Drop all queued-but-unsent frames and reset the in-progress send offset.
+ * g_queue_clear_full() would do this in one call, but it isn't available
+ * until glib 2.60 and QEMU's minimum is 2.56.
+ */
+static void cxl_accel_clear_tx_queue(CXLAccelDev *ct2d)
+{
+    CXLAccelTxFrame *frame;
+
+    while ((frame = g_queue_pop_head(&ct2d->tx_queue))) {
+        g_free(frame);
+    }
+    ct2d->tx_pos = 0;
+}
+
+/*
  * @brief Set up fd handlers after socket is successfully opened
  * This registers each fd with the same AIOContext owned by the QEMU main loop
  * NOTE: Do the callbacks fire in separate AIOThreads?
@@ -251,7 +276,7 @@ static void cxl_accel_rearm_socket(CXLAccelDev *ct2d)
 
     if (ct2d->connect_pending) {
         qemu_set_fd_handler(ct2d->sockfd, NULL, cxl_accel_write_cb, ct2d);
-    } else if (ct2d->tx_len > 0) {
+    } else if (!g_queue_is_empty(&ct2d->tx_queue)) {
         qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, cxl_accel_write_cb,
                             ct2d); /* enable both reading and writing */
     } else {
@@ -278,8 +303,7 @@ static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
     ct2d->peer_connected = false;
     ct2d->connect_pending = false;
     ct2d->rx_len = 0;
-    ct2d->tx_len = 0;
-    ct2d->tx_pos = 0;
+    cxl_accel_clear_tx_queue(ct2d);
 
     if (should_reconnect && ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
         cxl_accel_arm_reconnect_timer(ct2d);
@@ -451,7 +475,7 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         trace_cxl_accel_frame_read(hdr->tag, hdr->line_idx);
         rsp.payload_len = CXL_ACCEL_SOCKET_MAX_PAYLOAD;
         if (!cxl_accel_read_cacheline(ct2d, hdr->line_idx,
-                                      ct2d->tx_buf + sizeof(rsp))) {
+                                      ct2d->tx_scratch + sizeof(rsp))) {
             rsp.status = STATUS_ERR_IO;
             rsp.payload_len = 0;
         }
@@ -474,9 +498,9 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
              * TODO: Where should the results of a read completion go?
              * For now, write into the host's memory at the same line index
              * We also stash the completion status and first eight bytes into
-             * the device struct This is helpful for testing purposes, to ensure
-             * that the result is what we expect TBD on whether we keep both of
-             * these behaviors in future iterations
+             * the device struct. This is helpful for testing purposes, to
+             * ensure that the result is what we expect. TBD on whether we keep
+             * both of these behaviors in future iterations
              */
 
             uint64_t first8 = 0;
@@ -505,8 +529,8 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         return false; /* unknown opcode */
     }
 
-    /* Write the completion packet to the transmit buffer and add to queue */
-    memcpy(ct2d->tx_buf, &rsp, sizeof(rsp));
+    /* Write the completion packet to the scratchpad and add to queue */
+    memcpy(ct2d->tx_scratch, &rsp, sizeof(rsp));
     trace_cxl_accel_completion_sent(rsp.tag, rsp.line_idx, rsp.status,
                                     rsp.payload_len);
     cxl_accel_queue_tx(ct2d, rsp.payload_len);
@@ -571,6 +595,9 @@ static void cxl_accel_read_cb(void *opaque)
 
             /* Is the frame ill-formed? */
             if (!cxl_accel_frame_ready(&hdr, &frame_len)) {
+                trace_cxl_accel_peer_disconnected(
+                    ct2d->socket_path, "ill-formed frame header", true);
+                cxl_accel_close_peer(ct2d, true);
                 return;
             }
 
@@ -589,15 +616,14 @@ static void cxl_accel_read_cb(void *opaque)
             }
 
             /*
-             * Don't process operation if we have an ongoing transmission
-             * Otherwise, we risk polluting the transaction buffer
-             * Make an exception for completions, since no resp is required
+             * Execute the operation and, if a completion is owed, push it
+             * onto tx_queue. cxl_accel_handle_frame() stages into
+             * tx_scratch and cxl_accel_queue_tx() copies straight off of
+             * it, so multiple frames handled in this same loop (or one
+             * still being consumed by write_cb()) can't clobber each
+             * other. This removes the need to stall frame processing if
+             * a send is already in flight.
              */
-            if (ct2d->tx_len > 0 && hdr.opcode != OP_COMPLETION) {
-                return;
-            }
-
-            /* Exceute the operation and queue completion packet */
             if (!cxl_accel_handle_frame(ct2d, &hdr,
                                         ct2d->rx_buf + sizeof(hdr))) {
                 trace_cxl_accel_peer_disconnected(
@@ -608,10 +634,6 @@ static void cxl_accel_read_cb(void *opaque)
 
             /* Make space in the receive buffer for next transaction */
             cxl_accel_consume_rx(ct2d, frame_len);
-
-            if (ct2d->tx_len > 0) {
-                return;
-            }
         }
     }
 }
@@ -648,56 +670,75 @@ static void cxl_accel_write_cb(void *opaque)
         return;
     }
 
-    if (ct2d->tx_pos >= ct2d->tx_len) {
-        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
-        return;
-    }
+    /*
+     * Drain the queue: send whatever is at the head, popping and moving on
+     * to the next frame as each one completes. Continues across multiple
+     * frames in one call so a burst of small queued frames doesn't each
+     * wait for a separate writable event.
+     */
+    while (true) {
+        CXLAccelTxFrame *head = g_queue_peek_head(&ct2d->tx_queue);
 
-    /* Write data until send() succeeds or errors out  */
-    do {
-        ret = send(ct2d->sockfd, ct2d->tx_buf + ct2d->tx_pos,
-                   ct2d->tx_len - ct2d->tx_pos, MSG_NOSIGNAL);
-    } while (ret < 0 && errno == EINTR);
-
-    /* send() returned an error */
-    if (ret < 0) {
-        /* Send buffer is full, retry again later */
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        /* Queue is empty, nothing to send */
+        if (!head) {
+            qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
             return;
         }
-        /* Hit some other error, close connection */
-        trace_cxl_accel_peer_disconnected(ct2d->socket_path, "send() error",
-                                          true);
-        cxl_accel_close_peer(ct2d, true);
-        return;
-    }
 
-    /* Connection closed by peer, close our socket */
-    if (ret == 0) {
-        trace_cxl_accel_peer_disconnected(
-            ct2d->socket_path, "peer closed connection (EOF on send)", true);
-        cxl_accel_close_peer(ct2d, true);
-        return;
-    }
+        /* Write data until send() succeeds or errors out  */
+        do {
+            ret = send(ct2d->sockfd, head->data + ct2d->tx_pos,
+                       head->len - ct2d->tx_pos, MSG_NOSIGNAL);
+        } while (ret < 0 && errno == EINTR);
 
-    ct2d->tx_pos += ret;
-    if (ct2d->tx_pos >= ct2d->tx_len) {
-        ct2d->tx_len = 0;
+        /* send() returned an error */
+        if (ret < 0) {
+            /* Send buffer is full, retry again later */
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            }
+            /* Hit some other error, close connection */
+            trace_cxl_accel_peer_disconnected(ct2d->socket_path, "send() error",
+                                              true);
+            cxl_accel_close_peer(ct2d, true);
+            return;
+        }
+
+        /* Connection closed by peer, close our socket */
+        if (ret == 0) {
+            trace_cxl_accel_peer_disconnected(
+                ct2d->socket_path, "peer closed connection (EOF on send)",
+                true);
+            cxl_accel_close_peer(ct2d, true);
+            return;
+        }
+
+        ct2d->tx_pos += ret;
+        if (ct2d->tx_pos < head->len) {
+            /* Partial send; wait for the socket to become writable again */
+            return;
+        }
+
+        g_free(g_queue_pop_head(&ct2d->tx_queue));
         ct2d->tx_pos = 0;
-        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
     }
 }
 
 /* Add frame to the transmit queue */
 void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len)
 {
+    size_t len = sizeof(struct cxl_accel_msg_hdr) + payload_len;
+    CXLAccelTxFrame *frame;
+
     assert(payload_len <=
            CXL_ACCEL_SOCKET_MAX_PAYLOAD); /* no buffer overflow */
     assert(ct2d->sockfd >= 0);            /* socket exists */
-    assert(ct2d->tx_len == 0);            /* no ongoing transmission */
 
-    ct2d->tx_len = sizeof(struct cxl_accel_msg_hdr) + payload_len;
-    ct2d->tx_pos = 0;
+    frame = g_malloc(sizeof(*frame) + len);
+    frame->len = len;
+    memcpy(frame->data, ct2d->tx_scratch, len);
+    g_queue_push_tail(&ct2d->tx_queue, frame);
+
     cxl_accel_rearm_socket(ct2d);
     cxl_accel_write_cb(ct2d);
 }
@@ -705,8 +746,7 @@ void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len)
 static void cxl_accel_transport_reset(CXLAccelDev *ct2d)
 {
     ct2d->rx_len = 0;
-    ct2d->tx_len = 0;
-    ct2d->tx_pos = 0;
+    cxl_accel_clear_tx_queue(ct2d);
     cxl_accel_rearm_socket(ct2d);
 }
 
@@ -1032,7 +1072,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ct2d->peer_connected = false;
     ct2d->connect_pending = false;
     ct2d->rx_len = 0;
-    ct2d->tx_len = 0;
+    g_queue_init(&ct2d->tx_queue);
     ct2d->tx_pos = 0;
     ct2d->reconnect_timer = NULL;
     ct2d->reconnect_attempts = 0;
@@ -1103,7 +1143,7 @@ err_address_space_free:
     }
 }
 
-/* Identical to cxl_t3_exit(), with extra socket cleanup */
+/* Identical to ct3d_exit(), with extra socket cleanup */
 static void cxl_accel_exit(PCIDevice *pdev)
 {
     CXLAccelDev *ct2d = CXL_ACCEL(pdev);

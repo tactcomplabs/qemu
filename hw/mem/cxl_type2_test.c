@@ -50,13 +50,16 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint16_t line_idx)
         return;
     }
 
-    /* queue_tx asserts no transmission is already in flight */
-    if (ct2d->tx_len != 0) {
+    /*
+     * Tag is hardcoded to 1 (see TODO above), so this test harness can only
+     * track one outstanding request at a time.
+     */
+    if (!g_queue_is_empty(&ct2d->tx_queue)) {
         warn_report("cxl-accel-test: cannot send read, transmission in flight");
         return;
     }
 
-    memcpy(ct2d->tx_buf, &req, sizeof(req));
+    memcpy(ct2d->tx_scratch, &req, sizeof(req));
     trace_cxl_accel_read_request_sent(req.tag, req.line_idx);
     cxl_accel_queue_tx(ct2d, 0);
 }
@@ -83,15 +86,19 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint16_t line_idx)
         return;
     }
 
-    /* queue_tx asserts no transmission is already in flight */
-    if (ct2d->tx_len != 0) {
+    /*
+     * Tag is hardcoded to 1 (see cxl_accel_test_send_read()), so this test
+     * harness can only track one outstanding request at a time.
+     */
+    if (!g_queue_is_empty(&ct2d->tx_queue)) {
         warn_report("cxl-accel-test: cannot send write, "
                     "transmission in flight");
         return;
     }
 
-    memcpy(ct2d->tx_buf, &hdr, sizeof(hdr));
-    memset(ct2d->tx_buf + sizeof(hdr), SEED_BYTE, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
+    memcpy(ct2d->tx_scratch, &hdr, sizeof(hdr));
+    memset(ct2d->tx_scratch + sizeof(hdr), SEED_BYTE,
+           CXL_ACCEL_SOCKET_MAX_PAYLOAD);
 
     memset(&first8, SEED_BYTE, sizeof(first8));
     trace_cxl_accel_write_request_sent(hdr.tag, hdr.line_idx, first8);
@@ -100,7 +107,7 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint16_t line_idx)
 
 /*
  * QOM property setter (called by `qom-set`): fill this device's own local
- * line with a known, line-dependent constant so the peer's read returns a
+ * line with a known constant so the peer's read returns a
  * recognizable value.
  */
 static void cxl_accel_test_set_seed_line(Object *obj, Visitor *v,
