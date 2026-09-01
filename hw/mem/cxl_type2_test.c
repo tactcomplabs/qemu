@@ -43,7 +43,7 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
         .tag = 1, /* TODO: Find some way to create unique transaction IDs */
         .status = 0,
         .offset = offset,
-        .len = len,
+        .payload_len = len,
     };
 
     if (!ct2d->peer_connected || ct2d->sockfd < 0) {
@@ -79,7 +79,7 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
         .tag = 1,
         .status = 0,
         .offset = offset,
-        .len = len,
+        .payload_len = len,
     };
     uint64_t first8;
 

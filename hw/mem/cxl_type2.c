@@ -242,9 +242,14 @@ static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp);
 static void cxl_accel_reconnect_timer_cb(void *opaque);
 
 /*
- * One heap-allocated outbound frame, sized to its actual header+payload
- * length rather than the fixed max, so idle entries in tx_queue don't each
- * cost CXL_ACCEL_SOCKET_MAX_FRAME_SIZE bytes.
+ * Frame to be transmitted over sockets. data contains both the serialized
+ * cxl_accel_msg_hdr struct and the payload bytes (if applicable). len
+ * is the total length of data. For a given header hdr, we set
+ * len = sizeof(struct cxl_accel_msg_hdr) + hdr.payload_len. Every frame
+ * will be heap-allocated and pushed to the `tx_queue`. The frames will
+ * be sent and the transaction queue emptied when the socket is writable (see
+ * write_cb() for details). Make this dynamically sized to avoid unnecessarily
+ * filling the queue with data[CXL_ACCEL_SOCKET_MAX_PAYLOAD] objects
  */
 typedef struct CXLAccelTxFrame {
     size_t len;
@@ -321,7 +326,8 @@ static bool cxl_accel_frame_ready(const struct cxl_accel_msg_hdr *hdr,
     switch (hdr->opcode) {
     case OP_READ:
         /* Ensure requested read length is valid (no empty reads) */
-        if (hdr->len == 0 || hdr->len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+        if (hdr->payload_len == 0 ||
+            hdr->payload_len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
             return false;
         }
         *frame_len = sizeof(*hdr);
@@ -329,21 +335,22 @@ static bool cxl_accel_frame_ready(const struct cxl_accel_msg_hdr *hdr,
 
     case OP_WRITE:
         /* Ensure write payload length is valid (no empty writes) */
-        if (hdr->len == 0 || hdr->len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+        if (hdr->payload_len == 0 ||
+            hdr->payload_len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
             return false;
         }
-        *frame_len = sizeof(*hdr) + hdr->len;
+        *frame_len = sizeof(*hdr) + hdr->payload_len;
         return true;
 
     case OP_COMPLETION:
         /*
          * Ensure length isn't too big
-         * hdr->len == 0 is permissible (write completion),
+         * hdr->payload_len == 0 is permissible (write completion),
          */
-        if (hdr->len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+        if (hdr->payload_len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
             return false;
         }
-        *frame_len = sizeof(*hdr) + hdr->len;
+        *frame_len = sizeof(*hdr) + hdr->payload_len;
         return true;
 
     default:
@@ -471,29 +478,30 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         .tag = hdr->tag,
         .offset = hdr->offset,
         .status = STATUS_OK,
-        .len = 0,
+        .payload_len = 0,
     };
 
     switch (hdr->opcode) {
     case OP_READ:
-        trace_cxl_accel_frame_read(hdr->tag, hdr->offset, hdr->len);
-        rsp.len = hdr->len;
-        if (!cxl_accel_read_mem(ct2d, hdr->offset, hdr->len,
+        trace_cxl_accel_frame_read(hdr->tag, hdr->offset, hdr->payload_len);
+        rsp.payload_len = hdr->payload_len;
+        if (!cxl_accel_read_mem(ct2d, hdr->offset, hdr->payload_len,
                                 ct2d->tx_scratch + sizeof(rsp))) {
             rsp.status = STATUS_ERR_IO;
-            rsp.len = 0;
+            rsp.payload_len = 0;
         }
         break;
 
     case OP_WRITE:
-        trace_cxl_accel_frame_write(hdr->tag, hdr->offset, hdr->len);
-        if (!cxl_accel_write_mem(ct2d, hdr->offset, hdr->len, payload)) {
+        trace_cxl_accel_frame_write(hdr->tag, hdr->offset, hdr->payload_len);
+        if (!cxl_accel_write_mem(ct2d, hdr->offset, hdr->payload_len,
+                                 payload)) {
             rsp.status = STATUS_ERR_IO;
         }
         break;
 
     case OP_COMPLETION:
-        if (hdr->len != 0) {
+        if (hdr->payload_len != 0) {
             /*
              * TODO: Where should the results of a read completion go?
              * For now, write into the host's memory at the same offset.
@@ -505,15 +513,16 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
              */
             uint64_t first8 = 0;
 
-            memcpy(&first8, payload, MIN(hdr->len, sizeof(first8)));
+            memcpy(&first8, payload, MIN(hdr->payload_len, sizeof(first8)));
             ct2d->last_completion_status = hdr->status;
             ct2d->last_completion_first8 = first8;
             trace_cxl_accel_read_completion_ack(hdr->tag, hdr->offset,
-                                                hdr->len);
+                                                hdr->payload_len);
             trace_cxl_accel_read_completion_data(hdr->tag, hdr->offset,
                                                  hdr->status, first8);
 
-            if (!cxl_accel_write_mem(ct2d, hdr->offset, hdr->len, payload)) {
+            if (!cxl_accel_write_mem(ct2d, hdr->offset, hdr->payload_len,
+                                     payload)) {
                 warn_report("cxl-accel: failed to store read completion at "
                             "offset %" PRIu64,
                             hdr->offset);
@@ -521,7 +530,7 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         } else {
             /* Write completions have no payload, just log an ack */
             trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->offset,
-                                                  hdr->len);
+                                                  hdr->payload_len);
         }
         return true; /* no work needed */
 
@@ -531,8 +540,9 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
 
     /* Write the completion packet to the scratchpad and add to queue */
     memcpy(ct2d->tx_scratch, &rsp, sizeof(rsp));
-    trace_cxl_accel_completion_sent(rsp.tag, rsp.offset, rsp.status, rsp.len);
-    cxl_accel_queue_tx(ct2d, rsp.len);
+    trace_cxl_accel_completion_sent(rsp.tag, rsp.offset, rsp.status,
+                                    rsp.payload_len);
+    cxl_accel_queue_tx(ct2d, rsp.payload_len);
     return true;
 }
 

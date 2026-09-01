@@ -379,9 +379,17 @@ struct CXLType3Class {
  * Accel devices are a type3 device but with additional functionality.
  */
 
-/* Dimensions for headers and payloads */
+/*
+ * Dimensions for headers and payloads
+ * A header is a struct containing metadata about a given operation
+ * (see cxl_accel_msg_hdr below for details). The payload refers to the
+ * contiguous range of memory required by some operations, namely an
+ * OP_WRITE or a completion of an OP_READ request. Combined, the two
+ * objects form a frame, defined in cxl_type2.c. Every transaction
+ * over sockets must be serialized/deserialized into frames
+ */
 #define CXL_ACCEL_SOCKET_HDR_SIZE    15
-#define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) /* 64 KB; largest single op */
+#define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) /* 64 KB; cache line size */
 #define CXL_ACCEL_SOCKET_MAX_FRAME_SIZE                                        \
     (CXL_ACCEL_SOCKET_HDR_SIZE + CXL_ACCEL_SOCKET_MAX_PAYLOAD)
 
@@ -397,27 +405,21 @@ struct CXLType3Class {
  *   len     — size in bytes of the memory operation being requested or
  *             completed; always valid (echoed in COMPLETION)
  *
- * Whether `len` bytes of payload are actually attached to this frame
+ * Whether `payload_len` bytes of are actually attached to this frame
  * depends on the opcode:
- *   OP_READ       — never attached (len is the requested read size, but a
- *                   read request carries no data of its own)
- *   OP_WRITE      — always attached (len bytes to be written)
- *   OP_COMPLETION — attached iff len > 0 (a successful read's result data;
- *                   a write-ack or a failed op carries len == 0)
+ *   OP_READ       — never attached (payload_len is the requested read size, but
+ * a read request carries no data of its own)
+ * OP_WRITE        — always attached (payload_len bytes to be written)
+ * OP_COMPLETION   — attached iff payload_len > 0 (a successful read's result
+ * data; a write-ack or a failed op will have payload_len == 0)
  */
 typedef struct cxl_accel_msg_hdr {
-    uint8_t opcode;  /* OP_READ / OP_WRITE / OP_COMPLETION         */
-    uint8_t tag;     /* request tag, echoed in completion [0-255]  */
-    uint8_t status;  /* STATUS_OK / STATUS_ERR_* (completion only) */
-    uint64_t offset; /* DPA byte offset of the memory operation    */
-    uint32_t len;    /* size in bytes */
+    uint8_t opcode;       /* OP_READ / OP_WRITE / OP_COMPLETION         */
+    uint8_t tag;          /* request tag, echoed in completion [0-255]  */
+    uint8_t status;       /* STATUS_OK / STATUS_ERR_* (completion only) */
+    uint64_t offset;      /* DPA byte offset of the memory operation    */
+    uint32_t payload_len; /* payload size in bytes */
 } __attribute__((packed)) cxl_accel_msg_hdr;
-
-typedef struct cxl_accel_msg {
-    struct cxl_accel_msg_hdr hdr;
-    uint8_t
-        data[CXL_ACCEL_SOCKET_MAX_PAYLOAD]; /* valid iff hdr.payload_len > 0 */
-} cxl_accel_msg;
 
 /* Opcodes */
 #define OP_READ       0x00
