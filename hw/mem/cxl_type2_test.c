@@ -284,8 +284,11 @@ static void cxl_accel_test_get_completion_first8(Object *obj, Visitor *v,
     CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
     CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
-    uint64_t val =
-        req->state == CXL_ACCEL_REQ_COMPLETE ? req->completion_first8 : 0;
+    uint64_t val = 0;
+
+    if (req->state == CXL_ACCEL_REQ_COMPLETE) {
+        val = req->completion_first8;
+    }
 
     visit_type_uint64(v, name, &val, errp);
 }

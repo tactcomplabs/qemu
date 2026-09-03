@@ -805,6 +805,7 @@ static void cxl_accel_transport_reset(CXLAccelDev *ct2d)
 {
     ct2d->rx_len = 0;
     cxl_accel_clear_tx_queue(ct2d);
+    memset(&ct2d->outstanding, 0, sizeof(ct2d->outstanding));
     cxl_accel_rearm_socket(ct2d);
 }
 
@@ -1142,6 +1143,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
      */
     ct2d->sockfd = -1;
     ct2d->listen_fd = -1;
+    memset(&ct2d->outstanding, 0, sizeof(ct2d->outstanding));
     ct2d->next_tag_hint = 1;
 
     if (!cxl_accel_set_role(ct2d, errp)) {
