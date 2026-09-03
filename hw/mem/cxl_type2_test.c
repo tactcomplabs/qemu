@@ -16,49 +16,73 @@
  * realize/reset/config accessors are all inherited unchanged from
  * cxl-accel, so a cxl-accel-test instance behaves identically to a plain
  * cxl-accel one except for having these extra properties available.
- *
- * The only additional piece of information is verify_first8- the first eight
- * bytes of the host's cache line.
  */
 struct CXLAccelTestDev {
     CXLAccelDev parent_obj;
 
-    /* First 8 bytes read back by the most recent x-cxl-accel-verify-line */
+    /* First 8 bytes read back by the most recent x-cxl-accel-verify */
     uint64_t verify_first8;
+
+    /* Tag most recently allocated by cxl_accel_test_send_read/_send_write */
+    uint8_t last_alloc_tag;
+
+    /*
+     * Tag selected by x-cxl-accel-completion-query-tag, read by the
+     * x-cxl-accel-completion-status/-first8 getters
+     */
+    uint8_t query_tag;
+
+    /*
+     * Length staged by x-cxl-accel-len, consumed by the next
+     * x-cxl-accel-seed/-read/-write/-verify trigger. Split the same way
+     * tag/status are, since a QOM property setter can only have one value.
+     */
+    uint32_t pending_len;
 };
+
+/*
+ * Sentinel returned by x-cxl-accel-completion-status when the queried tag
+ * hasn't completed yet. Different from legitimate status codes
+ * (STATUS_OK/STATUS_ERR_OOB/STATUS_ERR_IO are 0/1/2) that get set by
+ * completions
+ */
+#define CXL_ACCEL_TEST_STATUS_PENDING 0xFF
 
 OBJECT_DECLARE_SIMPLE_TYPE(CXLAccelTestDev, CXL_ACCEL_TEST)
 
 /*
- * Initiate a single outbound D2H/H2D read for line_idx. The transport is
- * currently responder-only (nothing initiates a request without the
- * not-yet-implemented MMIO-forwarding path), so this is the injected
- * "first speaker" used to start the round-trip.
+ * Initiate a single outbound D2H/H2D read of len bytes at offset. The
+ * transport is currently responder-only (nothing initiates a request
+ * without the not-yet-implemented MMIO-forwarding path), so this is the
+ * injected "first speaker" used to start the round-trip.
  */
 static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
-                                     uint32_t len)
+                                     uint32_t len, Error **errp)
 {
-    struct cxl_accel_msg_hdr req = {
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(ct2d);
+    uint8_t tag;
+    struct cxl_accel_msg_hdr req;
+
+    if (!ct2d->peer_connected || ct2d->sockfd < 0) {
+        error_setg(errp, "cxl-accel-test: cannot send read, "
+                         "peer not connected");
+        return;
+    }
+
+    if (!cxl_accel_tag_alloc(ct2d, OP_READ, offset, len, &tag)) {
+        error_setg(errp, "cxl-accel-test: cannot send read, "
+                         "no free tags available");
+        return;
+    }
+    test->last_alloc_tag = tag;
+
+    req = (struct cxl_accel_msg_hdr){
         .opcode = OP_READ,
-        .tag = 1, /* TODO: Find some way to create unique transaction IDs */
+        .tag = tag,
         .status = 0,
         .offset = offset,
         .payload_len = len,
     };
-
-    if (!ct2d->peer_connected || ct2d->sockfd < 0) {
-        warn_report("cxl-accel-test: cannot send read, peer not connected");
-        return;
-    }
-
-    /*
-     * Tag is hardcoded to 1 (see TODO above), so this test harness can only
-     * track one outstanding request at a time.
-     */
-    if (!g_queue_is_empty(&ct2d->tx_queue)) {
-        warn_report("cxl-accel-test: cannot send read, transmission in flight");
-        return;
-    }
 
     memcpy(ct2d->tx_scratch, &req, sizeof(req));
     trace_cxl_accel_read_request_sent(req.tag, offset, len);
@@ -66,178 +90,261 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
 }
 
 /*
- * Initiate a single outbound D2H/H2D write for line_idx, sending a fixed,
- * dummy cache line of local data (not read from any of this
- * device's own memory) so the test can check the peer stored exactly
- * those bytes. Otherwise mirrors cxl_accel_test_send_read.
+ * Initiate a single outbound D2H/H2D write of len bytes at offset. Splats a
+ * known fill byte to fill buffer and sends to peer. The aforementioned fill
+ * byte is offset-dependent, allowing us to distinguish between multiple
+ * writes to the same peer. Otherwise mirrors cxl_accel_test_send_read.
  */
 static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
-                                      uint32_t len)
+                                      uint32_t len, Error **errp)
 {
-    struct cxl_accel_msg_hdr hdr = {
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(ct2d);
+    uint8_t tag;
+    struct cxl_accel_msg_hdr hdr;
+    uint8_t fill;
+    uint64_t first8;
+
+    if (!ct2d->peer_connected || ct2d->sockfd < 0) {
+        error_setg(errp, "cxl-accel-test: cannot send write, "
+                         "peer not connected");
+        return;
+    }
+
+    if (!cxl_accel_tag_alloc(ct2d, OP_WRITE, offset, len, &tag)) {
+        error_setg(errp, "cxl-accel-test: cannot send write, "
+                         "no free tags available");
+        return;
+    }
+    test->last_alloc_tag = tag;
+
+    hdr = (struct cxl_accel_msg_hdr){
         .opcode = OP_WRITE,
-        .tag = 1,
+        .tag = tag,
         .status = 0,
         .offset = offset,
         .payload_len = len,
     };
-    uint64_t first8;
-
-    if (!ct2d->peer_connected || ct2d->sockfd < 0) {
-        warn_report("cxl-accel-test: cannot send write, peer not connected");
-        return;
-    }
 
     /*
-     * Tag is hardcoded to 1 (see cxl_accel_test_send_read()), so this test
-     * harness can only track one outstanding request at a time.
+     * Fill byte depends on the target offset so that two concurrent writes
+     * to different offsets produce distinguishable content on the peer,
+     * proving a mix-up didn't occur.
      */
-    if (!g_queue_is_empty(&ct2d->tx_queue)) {
-        warn_report("cxl-accel-test: cannot send write, "
-                    "transmission in flight");
-        return;
-    }
+    fill = SEED_BYTE ^ offset;
 
     memcpy(ct2d->tx_scratch, &hdr, sizeof(hdr));
-    memset(ct2d->tx_scratch + sizeof(hdr), SEED_BYTE,
-           CXL_ACCEL_SOCKET_MAX_PAYLOAD);
+    memset(ct2d->tx_scratch + sizeof(hdr), fill, len);
 
-    memset(&first8, SEED_BYTE, sizeof(first8));
+    memset(&first8, fill, sizeof(first8));
     trace_cxl_accel_write_request_sent(hdr.tag, offset, len, first8);
-    cxl_accel_queue_tx(ct2d, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
+    cxl_accel_queue_tx(ct2d, len);
+}
+
+/*
+ * QOM property setter (called by `qom-set`): stage the length used by the
+ * next x-cxl-accel-seed/-read/-write/-verify trigger. Must be set before
+ * each such trigger, the same way x-cxl-accel-completion-query-tag must be
+ * set before reading x-cxl-accel-completion-status.
+ */
+static void cxl_accel_test_set_len(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
+
+    visit_type_uint32(v, name, &test->pending_len, errp);
 }
 
 /*
  * QOM property setter (called by `qom-set`): fill this device's own local
- * line with a known constant so the peer's read returns a
- * recognizable value.
+ * memory at offset (length derived from the last x-cxl-accel-len) with a known
+ * constant so the peer's read returns a recognizable value.
  */
-static void cxl_accel_test_set_seed_line(Object *obj, Visitor *v,
-                                         const char *name, void *opaque,
-                                         Error **errp)
+static void cxl_accel_test_set_seed(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
 {
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
-    uint16_t line;
     uint64_t offset;
 
-    if (!visit_type_uint16(v, name, &line, errp)) {
+    if (!visit_type_uint64(v, name, &offset, errp)) {
         return;
     }
 
-    g_autofree uint8_t *buf = g_malloc(CXL_ACCEL_SOCKET_MAX_PAYLOAD);
-    memset(buf, SEED_BYTE, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
-    offset = CXL_ACCEL_SOCKET_MAX_PAYLOAD * line;
-    if (!cxl_accel_write_mem(ct2d, offset, CXL_ACCEL_SOCKET_MAX_PAYLOAD, buf)) {
-        warn_report("cxl-accel-test: failed to seed line %u", line);
+    g_autofree uint8_t *buf = g_malloc(test->pending_len);
+    memset(buf, SEED_BYTE ^ offset, test->pending_len);
+    if (!cxl_accel_write_mem(ct2d, offset, test->pending_len, buf)) {
+        warn_report("cxl-accel-test: failed to seed offset %" PRIu64, offset);
     }
 }
 
 /*
  * QOM property setter (called by `qom-set`): initiate one read of the
- * peer's line.
+ * peer's memory at offset (length derived from the last x-cxl-accel-len).
  */
-static void cxl_accel_test_set_read_line(Object *obj, Visitor *v,
-                                         const char *name, void *opaque,
-                                         Error **errp)
+static void cxl_accel_test_set_read(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
 {
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
-    uint16_t line;
-    if (!visit_type_uint16(v, name, &line, errp)) {
+    uint64_t offset;
+
+    if (!visit_type_uint64(v, name, &offset, errp)) {
         return;
     }
 
-    uint64_t offset = line * CXL_ACCEL_SOCKET_MAX_PAYLOAD;
-    cxl_accel_test_send_read(ct2d, offset, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
+    cxl_accel_test_send_read(ct2d, offset, test->pending_len, errp);
 }
 
 /*
  * QOM property setter (called by `qom-set`): initiate one write to the
- * peer's line.
+ * peer's memory at offset (length derived from the last x-cxl-accel-len).
  */
-static void cxl_accel_test_set_write_line(Object *obj, Visitor *v,
-                                          const char *name, void *opaque,
-                                          Error **errp)
+static void cxl_accel_test_set_write(Object *obj, Visitor *v, const char *name,
+                                     void *opaque, Error **errp)
 {
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
-    uint16_t line;
-    if (!visit_type_uint16(v, name, &line, errp)) {
+    uint64_t offset;
+
+    if (!visit_type_uint64(v, name, &offset, errp)) {
         return;
     }
 
-    uint64_t offset = line * CXL_ACCEL_SOCKET_MAX_PAYLOAD;
-    cxl_accel_test_send_write(ct2d, offset, CXL_ACCEL_SOCKET_MAX_PAYLOAD);
+    cxl_accel_test_send_write(ct2d, offset, test->pending_len, errp);
 }
 
 /*
- * QOM property getter (called by `qom-get`): status of the most recently
- * received read completion, so a qtest can poll/assert on the outcome
- * instead of scraping trace output.
+ * QOM property getter (called by `qom-get`): the tag most recently
+ * allocated by x-cxl-accel-read/-write, so a qtest can learn
+ * which tag was assigned to the request it just issued.
  */
-static void cxl_accel_test_get_last_completion_status(Object *obj, Visitor *v,
-                                                      const char *name,
-                                                      void *opaque,
-                                                      Error **errp)
+static void cxl_accel_test_get_last_request_tag(Object *obj, Visitor *v,
+                                                const char *name, void *opaque,
+                                                Error **errp)
 {
-    CXLAccelDev *ct2d = CXL_ACCEL(obj);
-    uint8_t val = ct2d->last_completion_status;
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
+    uint8_t val = test->last_alloc_tag;
 
     visit_type_uint8(v, name, &val, errp);
 }
 
 /*
- * QOM property getter (called by `qom-get`): first 8 bytes of the most
- * recently received read completion's payload.
+ * QOM property setter (called by `qom-set`): select which outstanding
+ * request's completion the x-cxl-accel-completion-status/-first8 getters
+ * below report on. Follows the same set-then-get split as
+ * x-cxl-accel-verify/-verify-first8.
  */
-static void cxl_accel_test_get_last_completion_first8(Object *obj, Visitor *v,
-                                                      const char *name,
-                                                      void *opaque,
-                                                      Error **errp)
+static void cxl_accel_test_set_completion_query_tag(Object *obj, Visitor *v,
+                                                    const char *name,
+                                                    void *opaque, Error **errp)
 {
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
+    uint8_t tag;
+
+    if (!visit_type_uint8(v, name, &tag, errp)) {
+        return;
+    }
+
+    test->query_tag = tag;
+}
+
+/*
+ * QOM property getter (called by `qom-get`): completion status of the tag
+ * selected by x-cxl-accel-completion-query-tag, so a qtest can poll/assert
+ * on a specific request's outcome independently of any others in flight.
+ * Returns CXL_ACCEL_TEST_STATUS_PENDING if that tag hasn't completed yet.
+ */
+static void cxl_accel_test_get_completion_status(Object *obj, Visitor *v,
+                                                 const char *name, void *opaque,
+                                                 Error **errp)
+{
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
-    uint64_t val = ct2d->last_completion_first8;
+    CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
+
+    uint8_t val = CXL_ACCEL_TEST_STATUS_PENDING;
+    if (req->state == CXL_ACCEL_REQ_COMPLETE) {
+        val = req->completion_status;
+    }
+
+    visit_type_uint8(v, name, &val, errp);
+}
+
+/*
+ * QOM property getter (called by `qom-get`): first eight bytes of the
+ * completion payload for the tag selected by
+ * x-cxl-accel-completion-query-tag. Returns 0 if operation hasn't finished
+ * (check -completion-status first to differentiate "not done yet" from "first8
+ * is actually 0").
+ */
+static void cxl_accel_test_get_completion_first8(Object *obj, Visitor *v,
+                                                 const char *name, void *opaque,
+                                                 Error **errp)
+{
+    CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
+    CXLAccelDev *ct2d = CXL_ACCEL(obj);
+    CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
+    uint64_t val =
+        req->state == CXL_ACCEL_REQ_COMPLETE ? req->completion_first8 : 0;
 
     visit_type_uint64(v, name, &val, errp);
 }
 
 /*
- * QOM property setter (called by `qom-set`): read this device's own local
- * line from its memory and stash its first 8 bytes in CXLAccelTestDev.
- * This lets a later `qom-get` of x-cxl-accel-verify-line-first8 return
- * the read bytes to the user.
-
- * Split into a setter (takes the line index) plus a separate getter (returns
- * the result) because a single QOM property can't do both: a `qom-get` call
- * carries no input value for a getter to read, so the line index has to arrive
- * via a distinct settable property first. This is the same pattern for the
- * round-trip read test (x-cxl-accel-seed-line/x-cxl-accel-read-line)
+ * QOM property setter (called by `qom-set`): release a completed tag back
+ * to the allocator once the qtest has finished reading its result.
  */
-static void cxl_accel_test_set_verify_line(Object *obj, Visitor *v,
+static void cxl_accel_test_set_release_tag(Object *obj, Visitor *v,
                                            const char *name, void *opaque,
                                            Error **errp)
 {
+    CXLAccelDev *ct2d = CXL_ACCEL(obj);
+    uint8_t tag;
+
+    if (!visit_type_uint8(v, name, &tag, errp)) {
+        return;
+    }
+
+    cxl_accel_tag_free(ct2d, tag);
+}
+
+/*
+ * QOM property setter (called by `qom-set`): read this device's own local
+ * memory at offset (length derived from the last x-cxl-accel-len) and stash its
+ * first eight bytes in CXLAccelTestDev. This lets a later `qom-get` of
+ * x-cxl-accel-verify-first8 return the read bytes to the user.
+ *
+ * Split into a setter (takes the offset) plus a separate getter (returns
+ * the result) because a single QOM property can't do both: a `qom-get` call
+ * carries no input value for a getter to read, so the offset has to arrive
+ * via a distinct settable property first. This is the same pattern used by
+ * the round-trip read test (x-cxl-accel-seed/x-cxl-accel-read).
+ */
+static void cxl_accel_test_set_verify(Object *obj, Visitor *v, const char *name,
+                                      void *opaque, Error **errp)
+{
     CXLAccelTestDev *test = CXL_ACCEL_TEST(obj);
     CXLAccelDev *ct2d = CXL_ACCEL(obj);
-    uint16_t line;
     uint64_t offset;
-    g_autofree uint8_t *buf = NULL;
 
-    if (!visit_type_uint16(v, name, &line, errp)) {
+    if (!visit_type_uint64(v, name, &offset, errp)) {
         return;
     }
 
-    offset = CXL_ACCEL_SOCKET_MAX_PAYLOAD * line;
-    buf = g_malloc(CXL_ACCEL_SOCKET_MAX_PAYLOAD);
-    if (!cxl_accel_read_mem(ct2d, offset, CXL_ACCEL_SOCKET_MAX_PAYLOAD, buf)) {
-        warn_report("cxl-accel-test: failed to verify line %u", line);
+    g_autofree uint8_t *buf = g_malloc0(test->pending_len);
+    if (!cxl_accel_read_mem(ct2d, offset, test->pending_len, buf)) {
+        warn_report("cxl-accel-test: failed to verify offset %" PRIu64, offset);
         return;
     }
 
-    memcpy(&test->verify_first8, buf, sizeof(test->verify_first8));
+    test->verify_first8 = 0; /* zero out in case pending_len < 8 */
+    memcpy(&test->verify_first8, buf,
+           MIN(test->pending_len, sizeof(test->verify_first8)));
 }
 
 /*
  * QOM property getter (called by `qom-get`): first 8 bytes read back by
- * the most recent x-cxl-accel-verify-line.
+ * the most recent x-cxl-accel-verify.
  */
 static void cxl_accel_test_get_verify_first8(Object *obj, Visitor *v,
                                              const char *name, void *opaque,
@@ -250,21 +357,27 @@ static void cxl_accel_test_get_verify_first8(Object *obj, Visitor *v,
 
 static void cxl_accel_test_instance_init(Object *obj)
 {
-    object_property_add(obj, "x-cxl-accel-seed-line", "uint16", NULL,
-                        cxl_accel_test_set_seed_line, NULL, NULL);
-    object_property_add(obj, "x-cxl-accel-read-line", "uint16", NULL,
-                        cxl_accel_test_set_read_line, NULL, NULL);
-    object_property_add(obj, "x-cxl-accel-write-line", "uint16", NULL,
-                        cxl_accel_test_set_write_line, NULL, NULL);
-    object_property_add(obj, "x-cxl-accel-last-completion-status", "uint8",
-                        cxl_accel_test_get_last_completion_status, NULL, NULL,
-                        NULL);
-    object_property_add(obj, "x-cxl-accel-last-completion-first8", "uint64",
-                        cxl_accel_test_get_last_completion_first8, NULL, NULL,
-                        NULL);
-    object_property_add(obj, "x-cxl-accel-verify-line", "uint16", NULL,
-                        cxl_accel_test_set_verify_line, NULL, NULL);
-    object_property_add(obj, "x-cxl-accel-verify-line-first8", "uint64",
+    object_property_add(obj, "x-cxl-accel-len", "uint32", NULL,
+                        cxl_accel_test_set_len, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-seed", "uint64", NULL,
+                        cxl_accel_test_set_seed, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-read", "uint64", NULL,
+                        cxl_accel_test_set_read, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-write", "uint64", NULL,
+                        cxl_accel_test_set_write, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-last-request-tag", "uint8",
+                        cxl_accel_test_get_last_request_tag, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-completion-query-tag", "uint8", NULL,
+                        cxl_accel_test_set_completion_query_tag, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-completion-status", "uint8",
+                        cxl_accel_test_get_completion_status, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-completion-first8", "uint64",
+                        cxl_accel_test_get_completion_first8, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-release-tag", "uint8", NULL,
+                        cxl_accel_test_set_release_tag, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-verify", "uint64", NULL,
+                        cxl_accel_test_set_verify, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-verify-first8", "uint64",
                         cxl_accel_test_get_verify_first8, NULL, NULL, NULL);
 }
 

@@ -400,7 +400,8 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
      * For now, assume an identity mapping for address translation
      */
 
-    /* Check that transaction is nontrivial and not OOB
+    /*
+     * Check that transaction is nontrivial and not OOB
      * NOTE: dpa_offset + len < dpa_offset checks if the LHS overflows uint64_t
      * Do not consolidate the first two statements into len <= 0
      */
@@ -449,8 +450,7 @@ bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
                               len) == MEMTX_OK;
 }
 
-/* Write len bytes of data to dpa_offset in the current device's address region
- */
+/* Write len bytes of data to dpa_offset in the device's address region */
 bool cxl_accel_write_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
                          const uint8_t *data)
 {
@@ -500,26 +500,31 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         }
         break;
 
-    case OP_COMPLETION:
+    case OP_COMPLETION: {
+        CXLAccelOutstandingReq *req = &ct2d->outstanding[hdr->tag];
+
+        /* Check that we recognize the returned tag */
+        if (hdr->tag == CXL_ACCEL_TAG_INVALID ||
+            req->state != CXL_ACCEL_REQ_PENDING) {
+            warn_report("cxl-accel: unexpected completion for tag %u",
+                        hdr->tag);
+            return true; /* keep connection alive, even with bad response */
+        }
+
+        req->completion_status = hdr->status;
+        req->completion_first8 = 0;
+
         if (hdr->payload_len != 0) {
             /*
-             * TODO: Where should the results of a read completion go?
-             * For now, write into the host's memory at the same offset.
-             * We also stash the completion status and first eight bytes
-             * (or fewer, if len < 8) into the device struct. This is
-             * helpful for testing purposes, to ensure that the result is
-             * what we expect. TBD on whether we keep both of these
-             * behaviors in future iterations
+             * Write into the host's memory at the same offset, and stash the
+             * first eight bytes (or fewer, if len < 8) for test purposes.
              */
-            uint64_t first8 = 0;
-
-            memcpy(&first8, payload, MIN(hdr->payload_len, sizeof(first8)));
-            ct2d->last_completion_status = hdr->status;
-            ct2d->last_completion_first8 = first8;
+            memcpy(&req->completion_first8, payload,
+                   MIN(hdr->payload_len, sizeof(req->completion_first8)));
             trace_cxl_accel_read_completion_ack(hdr->tag, hdr->offset,
                                                 hdr->payload_len);
-            trace_cxl_accel_read_completion_data(hdr->tag, hdr->offset,
-                                                 hdr->status, first8);
+            trace_cxl_accel_read_completion_data(
+                hdr->tag, hdr->offset, hdr->status, req->completion_first8);
 
             if (!cxl_accel_write_mem(ct2d, hdr->offset, hdr->payload_len,
                                      payload)) {
@@ -532,7 +537,10 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
             trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->offset,
                                                   hdr->payload_len);
         }
-        return true; /* no work needed */
+
+        req->state = CXL_ACCEL_REQ_COMPLETE;
+        return true; /* no response needed */
+    }
 
     default:
         return false; /* unknown opcode */
@@ -754,6 +762,43 @@ void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t len)
 
     cxl_accel_rearm_socket(ct2d);
     cxl_accel_write_cb(ct2d);
+}
+
+/*
+ * Allocate a free tag and mark it PENDING in the outstanding request table,
+ * recording the request's opcode/offset/len for later reference. Returns
+ * false if all 255 tags are currently pending. There is no blocking/waiting
+ * fallback, so the caller must refuse to send if no tag is provided
+ */
+bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
+                         uint32_t len, uint8_t *tag_out)
+{
+    /* TODO: Lock guard here eventually */
+    for (int i = 0; i < CXL_ACCEL_TAG_COUNT - 1; i++) {
+        uint8_t tag = ct2d->next_tag_hint++;
+        if (tag == CXL_ACCEL_TAG_INVALID ||
+            ct2d->outstanding[tag].state != CXL_ACCEL_REQ_FREE) {
+            continue;
+        }
+        ct2d->outstanding[tag] = (CXLAccelOutstandingReq){
+            .state = CXL_ACCEL_REQ_PENDING,
+            .opcode = opcode,
+            .offset = offset,
+            .len = len,
+        };
+        *tag_out = tag;
+        return true;
+    }
+
+    return false;
+}
+
+/* Release a completed (or never-sent) tag back to the allocator. */
+void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag)
+{
+    if (tag != CXL_ACCEL_TAG_INVALID) {
+        ct2d->outstanding[tag].state = CXL_ACCEL_REQ_FREE;
+    }
 }
 
 static void cxl_accel_transport_reset(CXLAccelDev *ct2d)
@@ -1097,6 +1142,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
      */
     ct2d->sockfd = -1;
     ct2d->listen_fd = -1;
+    ct2d->next_tag_hint = 1;
 
     if (!cxl_accel_set_role(ct2d, errp)) {
         cxl_accel_cleanup_socket_state(ct2d);
