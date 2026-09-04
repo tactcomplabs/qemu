@@ -295,6 +295,32 @@ static void cxl_accel_rearm_socket(CXLAccelDev *ct2d)
 }
 
 /*
+ * Invalidate all pending requests, setting the status field to STATUS_ERR_CONN
+ *
+ * The motivation for this is handling the case when the connection drops after
+ * the peer sends a completion but before this device can read the response off
+ * the socket. If this happens, the device is unable to recover the completion
+ * response and should inform the requester that the transaction failed.
+ *
+ * Note that we shouldn't mark these tags as free. If we did, another
+ * transaction could be allocated the same tag and populate the table entry,
+ * thereby fooling the original into thinking their request was successful. The
+ * only mechanism for freeing tags is cxl_accel_tag_free(), which should be
+ * invoked after the caller is finished processing the completed response.
+ */
+static void cxl_accel_invalidate_pending_reqs(CXLAccelDev *ct2d)
+{
+    CXLAccelOutstandingReq *req;
+    for (int i = 1; i < CXL_ACCEL_TAG_COUNT; i++) {
+        req = &ct2d->outstanding[i];
+        if (req->state == CXL_ACCEL_REQ_PENDING) {
+            req->state = CXL_ACCEL_REQ_COMPLETE;
+            req->completion_status = STATUS_ERR_CONN;
+        }
+    }
+}
+
+/*
  * @brief Close socket resources after error, peer closure, or teardown
  * @param should_reconnect: whether to schedule a device-side reconnect attempt
  * after tearing down state. Must be false when called from teardown paths
@@ -312,7 +338,10 @@ static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
     ct2d->peer_connected = false;
     ct2d->connect_pending = false;
     ct2d->rx_len = 0;
+
+    /* Destroy both queued and pending transactions */
     cxl_accel_clear_tx_queue(ct2d);
+    cxl_accel_invalidate_pending_reqs(ct2d);
 
     if (should_reconnect && ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
         cxl_accel_arm_reconnect_timer(ct2d);
@@ -804,7 +833,7 @@ static void cxl_accel_transport_reset(CXLAccelDev *ct2d)
 {
     ct2d->rx_len = 0;
     cxl_accel_clear_tx_queue(ct2d);
-    memset(&ct2d->outstanding, 0, sizeof(ct2d->outstanding));
+    cxl_accel_invalidate_pending_reqs(ct2d);
     cxl_accel_rearm_socket(ct2d);
 }
 

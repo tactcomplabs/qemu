@@ -426,9 +426,10 @@ typedef struct cxl_accel_msg_hdr {
 #define OP_COMPLETION 0x02
 
 /* Status codes for OP_COMPLETION */
-#define STATUS_OK      0x00
-#define STATUS_ERR_OOB 0x01 /* offset/len out of bounds */
-#define STATUS_ERR_IO  0x02 /* internal device error    */
+#define STATUS_OK       0x00
+#define STATUS_ERR_OOB  0x01 /* offset/len out of bounds */
+#define STATUS_ERR_IO   0x02 /* internal device error    */
+#define STATUS_ERR_CONN 0x03 /* connection dropped */
 
 /* Tags to identify memory transactions with */
 #define CXL_ACCEL_TAG_INVALID 0   /* tags [1-255] can be used */
