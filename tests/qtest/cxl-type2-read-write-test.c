@@ -179,7 +179,13 @@ static void test_d2h_concurrent_reads(void)
         g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
     g_autofree char *dev_cmd =
         g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
-    const uint64_t offset_a = 0x1000, offset_b = 0x2000;
+
+    /*
+     * Pick offsets far enough apart to ensure the local writes don't overlap.
+     * Also, make sure lowest byte differs between offsets to prevent
+     * expected_first8 from being the same for both transactions
+     */
+    const uint64_t offset_a = 0x1010, offset_b = 0x2020;
     QTestState *host, *dev;
     uint8_t tag_a, tag_b;
 

@@ -773,7 +773,7 @@ bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
                          uint32_t len, uint8_t *tag_out)
 {
     /* TODO: Lock guard here eventually */
-    for (int i = 0; i < CXL_ACCEL_TAG_COUNT - 1; i++) {
+    for (int i = 0; i < CXL_ACCEL_TAG_COUNT; i++) {
         uint8_t tag = ct2d->next_tag_hint++;
         if (tag == CXL_ACCEL_TAG_INVALID ||
             ct2d->outstanding[tag].state != CXL_ACCEL_REQ_FREE) {

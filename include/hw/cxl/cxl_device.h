@@ -398,11 +398,11 @@ struct CXLType3Class {
  * Followed immediately by `len` bytes of data, if any (see below).
  *
  * Field validity by opcode:
- *   opcode  — always valid
- *   tag     — always valid (echoed in COMPLETION to match request)
- *   status  — valid only in COMPLETION; set to 0x00 in requests
- *   offset  — DPA byte offset; always valid (echoed in COMPLETION)
- *   len     — size in bytes of the memory operation being requested or
+ *   opcode      — always valid
+ *   tag         — always valid (echoed in COMPLETION to match request)
+ *   status      — valid only in COMPLETION; set to 0x00 in requests
+ *   offset      — DPA byte offset; always valid (echoed in COMPLETION)
+ *   payload_len — size in bytes of the memory operation being requested or
  *             completed; always valid (echoed in COMPLETION)
  *
  * Whether `payload_len` bytes of are actually attached to this frame
