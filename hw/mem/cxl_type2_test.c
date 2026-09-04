@@ -110,6 +110,11 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
         return;
     }
 
+    if (len > CXL_ACCEL_SOCKET_MAX_PAYLOAD) {
+        error_setg(errp, "cxl-accel-test: write exceeds max supported payload");
+        return;
+    }
+
     if (!cxl_accel_tag_alloc(ct2d, OP_WRITE, offset, len, &tag)) {
         error_setg(errp, "cxl-accel-test: cannot send write, "
                          "no free tags available");

@@ -514,20 +514,19 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         req->completion_status = hdr->status;
         req->completion_first8 = 0;
 
-        if (hdr->payload_len != 0) {
+        if (req->opcode == OP_READ) {
             /*
              * Write into the host's memory at the same offset, and stash the
              * first eight bytes (or fewer, if len < 8) for test purposes.
              */
             memcpy(&req->completion_first8, payload,
-                   MIN(hdr->payload_len, sizeof(req->completion_first8)));
+                   MIN(req->len, sizeof(req->completion_first8)));
             trace_cxl_accel_read_completion_ack(hdr->tag, hdr->offset,
                                                 hdr->payload_len);
             trace_cxl_accel_read_completion_data(
                 hdr->tag, hdr->offset, hdr->status, req->completion_first8);
 
-            if (!cxl_accel_write_mem(ct2d, hdr->offset, hdr->payload_len,
-                                     payload)) {
+            if (!cxl_accel_write_mem(ct2d, req->offset, req->len, payload)) {
                 warn_report("cxl-accel: failed to store read completion at "
                             "offset %" PRIu64,
                             hdr->offset);
