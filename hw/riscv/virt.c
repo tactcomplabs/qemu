@@ -1288,8 +1288,17 @@ static void virt_machine_done(Notifier *notifier, void *data)
                               &error_fatal);
 
     if (s->cxl_devices_state.is_enabled) {
-        cxl_fmws_link_targets(&error_fatal);}
+        cxl_fmws_link_targets(&error_fatal);
+    }
 
+    /*
+     * Advertise the pxb/pxb-cxl expander root buses to firmware so that
+     * it enumerates behind them and assigns bus numbers and windows.  For
+     * the CXL host bridges, build_crs() then builds the ACPI0016 _CRS
+     * from the resulting state when the guest reads the ACPI tables.
+     * This is a no-op without any expander root bus.
+     */
+    fw_cfg_add_extra_pci_roots(s->pci_bus, s->fw_cfg);
     /*
      * Only direct boot kernel is currently supported for KVM VM,
      * so the "-bios" parameter is not supported when KVM is enabled.
