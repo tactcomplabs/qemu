@@ -379,36 +379,46 @@ struct CXLType3Class {
  * Accel devices are a type3 device but with additional functionality.
  */
 
-/* Dimensions for headers and payloads */
-#define CXL_ACCEL_SOCKET_HDR_SIZE    9
-#define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) /* 64 KB */
+/*
+ * Dimensions for headers and payloads
+ * A header is a struct containing metadata about a given operation
+ * (see cxl_accel_msg_hdr below for details). The payload refers to the
+ * contiguous range of memory required by some operations, namely an
+ * OP_WRITE or a completion of an OP_READ request. Combined, the two
+ * objects form a frame, defined in cxl_type2.c. Every transaction
+ * over sockets must be serialized/deserialized into frames
+ */
+#define CXL_ACCEL_SOCKET_HDR_SIZE    15
+#define CXL_ACCEL_SOCKET_MAX_PAYLOAD (1 << 16) /* 64 KB; cache line size */
 #define CXL_ACCEL_SOCKET_MAX_FRAME_SIZE                                        \
     (CXL_ACCEL_SOCKET_HDR_SIZE + CXL_ACCEL_SOCKET_MAX_PAYLOAD)
 
 /*
- * Fixed 9-byte wire header. Always transmitted first.
- * Followed immediately by `payload_len` bytes of cache line data.
+ * Fixed 15-byte wire header. Always transmitted first.
+ * Followed immediately by `len` bytes of data, if any (see below).
  *
  * Field validity by opcode:
  *   opcode      — always valid
  *   tag         — always valid (echoed in COMPLETION to match request)
- *   line_idx    — always valid (echoed in COMPLETION)
  *   status      — valid only in COMPLETION; set to 0x00 in requests
- *   payload_len — always valid; always 0 or CACHE_LINE_SIZE
+ *   offset      — DPA byte offset; always valid (echoed in COMPLETION)
+ *   payload_len — size in bytes of the memory operation being requested or
+ *             completed; always valid (echoed in COMPLETION)
+ *
+ * Whether `payload_len` bytes of are actually attached to this frame
+ * depends on the opcode:
+ * OP_READ         — never attached (payload_len is the requested read size)
+ * OP_WRITE        — always attached (payload_len bytes to be written)
+ * OP_COMPLETION   — attached iff payload_len > 0 (a successful read's result
+ * data; a write-ack or a failed op will have payload_len == 0)
  */
 typedef struct cxl_accel_msg_hdr {
     uint8_t opcode;       /* OP_READ / OP_WRITE / OP_COMPLETION         */
     uint8_t tag;          /* request tag, echoed in completion [0-255]  */
     uint8_t status;       /* STATUS_OK / STATUS_ERR_* (completion only) */
-    uint16_t line_idx;    /* cache line index                           */
-    uint32_t payload_len; /* 0 or CXL_ACCEL_MAX_PAYLOAD                 */
+    uint64_t offset;      /* DPA byte offset of the memory operation    */
+    uint32_t payload_len; /* payload size in bytes */
 } __attribute__((packed)) cxl_accel_msg_hdr;
-
-typedef struct cxl_accel_msg {
-    struct cxl_accel_msg_hdr hdr;
-    uint8_t
-        data[CXL_ACCEL_SOCKET_MAX_PAYLOAD]; /* valid iff hdr.payload_len > 0 */
-} cxl_accel_msg;
 
 /* Opcodes */
 #define OP_READ       0x00
@@ -416,9 +426,31 @@ typedef struct cxl_accel_msg {
 #define OP_COMPLETION 0x02
 
 /* Status codes for OP_COMPLETION */
-#define STATUS_OK      0x00
-#define STATUS_ERR_OOB 0x01 /* line_idx out of bounds */
-#define STATUS_ERR_IO  0x02 /* internal device error  */
+#define STATUS_OK       0x00
+#define STATUS_ERR_OOB  0x01 /* offset/len out of bounds */
+#define STATUS_ERR_IO   0x02 /* internal device error    */
+#define STATUS_ERR_CONN 0x03 /* connection dropped */
+
+/* Tags to identify memory transactions with */
+#define CXL_ACCEL_TAG_INVALID 0   /* tags [1-255] can be used */
+#define CXL_ACCEL_TAG_COUNT   256 /* tag is uint8_t */
+
+/* State of a memory request */
+typedef enum CXLAccelReqState {
+    CXL_ACCEL_REQ_FREE = 0,
+    CXL_ACCEL_REQ_PENDING,
+    CXL_ACCEL_REQ_COMPLETE,
+} CXLAccelReqState;
+
+/* Data to store inside outgoing request table in device */
+typedef struct CXLAccelOutstandingReq {
+    CXLAccelReqState state;
+    uint8_t opcode; /* OP_READ/OP_WRITE that allocated this tag */
+    uint64_t offset;
+    uint32_t len;
+    uint8_t completion_status;  /* valid only when state == COMPLETE */
+    uint64_t completion_first8; /* valid only when state == COMPLETE */
+} CXLAccelOutstandingReq;
 
 struct CXLAccelDev {
     /* private */
@@ -434,17 +466,38 @@ struct CXLAccelDev {
     bool connect_pending;
     size_t rx_len;
     uint8_t rx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
-    size_t tx_len;
-    size_t tx_pos;
-    uint8_t tx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
 
     /*
-     * Result of the most recently processed OP_COMPLETION carrying a
-     * payload (i.e. a read completion). Set by cxl_accel_handle_frame() as a
-     * side effect of handling any such completion.
+     * Outbound frames awaiting transmission, in FIFO order. A queue (rather
+     * than a single buffer) is needed because more than one frame can
+     * become ready to send before write_cb() finishes draining the
+     * previous one (e.g. this side owes the peer a completion while also
+     * wanting to initiate its own request); Contains heap-allocated
+     * CXLAccelTxFrame* (see cxl_type2.c).
      */
-    uint8_t last_completion_status;
-    uint64_t last_completion_first8;
+    GQueue tx_queue;
+    size_t tx_pos; /* bytes of the head frame already sent */
+
+    /* Scratchpad for composing frames before adding to tx_queue */
+    uint8_t tx_scratch[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+
+    /*
+     * Outstanding request table, indexed by tag. The tag life cycle works as
+     follows:
+     * 1.) cxl_accel_tag_alloc() gives the caller a free tag and marks the
+     corresponding entry as CXL_ACCEL_REQ_PENDING. The request is then sent
+     to the device's peer.
+     * 2.) When the completion packet returns, cxl_accel_handle_frame() sets
+     the table entry's state to CXL_ACCEL_REQ_COMPLETE.
+     * 3.) Once the original requester reads the returned data, it calls
+     cxl_accel_tag_free(), which marks the tag as free for a future request.
+     *
+     * NOTE: All access happens on the main-loop AioContext right now. This will
+     * need a QemuMutex once the transport moves onto an IOThread, since
+     * this table can be modified by multiple concurrent threads
+     */
+    CXLAccelOutstandingReq outstanding[CXL_ACCEL_TAG_COUNT];
+    uint8_t next_tag_hint;
 
     /* Device-role reconnect state; stays NULL/0 for the host role */
     QEMUTimer *reconnect_timer;
@@ -517,11 +570,14 @@ void ct3d_registers(void);
  * hw/mem/cxl_type2_test.c (the cxl-accel-test QOM subclass used only by
  * tests/qtest/cxl-type2-test.c) can drive them without duplicating logic.
  */
-void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t payload_len);
-bool cxl_accel_write_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
-                               const uint8_t *data);
-bool cxl_accel_read_cacheline(CXLAccelDev *ct2d, uint16_t line_idx,
-                              uint8_t *data);
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t len);
+bool cxl_accel_write_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
+                         const uint8_t *data);
+bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
+                        uint8_t *data);
+bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
+                         uint32_t len, uint8_t *tag_out);
+void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag);
 
 MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
                            unsigned size, MemTxAttrs attrs);
