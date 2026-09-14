@@ -14,10 +14,13 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "block/aio.h"
 #include "hw/cxl/cxl_component.h"
 #include "hw/cxl/cxl_events.h"
 #include "hw/pci/pci_device.h"
 #include "qapi/qapi-commands-cxl.h"
+#include "qemu/thread.h"
+#include "sysemu/iothread.h"
 
 /*
  * The following is how a CXL device's Memory Device registers are laid out.
@@ -543,12 +546,38 @@ struct CXLAccelDev {
      * 3.) Once the original requester reads the returned data, it calls
      cxl_accel_tag_free(), which marks the tag as free for a future request.
      *
-     * NOTE: All access happens on the main-loop AioContext right now. This will
-     * need a QemuMutex once the transport moves onto an IOThread, since
-     * this table can be modified by multiple concurrent threads
+     * Guarded by req_lock: the table is reachable from vCPU threads (which
+     * allocate a tag and then block on the entry's event) and from the
+     * transport IOThread (which resolves entries on completion, connection
+     * drop, or watchdog timeout).
+     *
+     * Lock order is req_lock before tx_lock. Neither may be held across
+     * address_space_*(), socket I/O, qemu_event_wait(), or a call that
+     * rearms fd handlers.
      */
     CXLAccelOutstandingReq outstanding[CXL_ACCEL_TAG_COUNT];
     uint8_t next_tag_hint;
+    QemuMutex req_lock;
+
+    /*
+     * The transport's event loop. Every fd handler, timer and bottom half
+     * below belongs to this context, never to the main loop: a vCPU thread
+     * blocked on a peer round trip must not be the thread responsible for
+     * servicing that peer's traffic.
+     *
+     * `iothread` is the object owning `ctx`. It is either supplied by the
+     * user through the "iothread" property or created by realize(); only in
+     * the latter case does the device own it (owns_iothread).
+     */
+    IOThread *iothread;
+    AioContext *ctx;
+    bool owns_iothread;
+
+    /* Kicks the IOThread into draining tx_queue after a cross-thread push */
+    QEMUBH *tx_bh;
+
+    /* Fails requests whose peer never answered; see cxl_accel_watchdog_cb() */
+    QEMUTimer *watchdog_timer;
 
     /* Device-role reconnect state; stays NULL/0 for the host role */
     QEMUTimer *reconnect_timer;

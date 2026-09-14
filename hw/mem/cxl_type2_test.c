@@ -100,6 +100,7 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
     CXLAccelTestDev *test = CXL_ACCEL_TEST(ct2d);
     uint8_t tag;
     struct cxl_accel_msg_hdr hdr;
+    g_autofree uint8_t *payload = NULL;
     uint8_t fill;
     uint64_t first8;
 
@@ -136,12 +137,12 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
      */
     fill = SEED_BYTE ^ offset;
 
-    memcpy(ct2d->tx_scratch, &hdr, sizeof(hdr));
-    memset(ct2d->tx_scratch + sizeof(hdr), fill, len);
+    payload = g_malloc(len);
+    memset(payload, fill, len);
 
     memset(&first8, fill, sizeof(first8));
     trace_cxl_accel_write_request_sent(hdr.tag, offset, len, first8);
-    cxl_accel_queue_tx(ct2d, len);
+    cxl_accel_queue_tx(ct2d, &hdr, payload, len);
 }
 
 /*
@@ -267,8 +268,15 @@ static void cxl_accel_test_get_completion_status(Object *obj, Visitor *v,
     CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
 
     uint8_t val = CXL_ACCEL_TEST_STATUS_PENDING;
-    if (req->state == CXL_ACCEL_REQ_COMPLETE) {
-        val = req->completion_status;
+
+    /*
+     * The transport IOThread resolves entries concurrently with this getter,
+     * so state and status have to be sampled together under req_lock.
+     */
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock) {
+        if (req->state == CXL_ACCEL_REQ_COMPLETE) {
+            val = req->completion_status;
+        }
     }
 
     visit_type_uint8(v, name, &val, errp);
@@ -290,8 +298,10 @@ static void cxl_accel_test_get_completion_first8(Object *obj, Visitor *v,
     CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
     uint64_t val = 0;
 
-    if (req->state == CXL_ACCEL_REQ_COMPLETE) {
-        val = req->completion_first8;
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock) {
+        if (req->state == CXL_ACCEL_REQ_COMPLETE) {
+            val = req->completion_data;
+        }
     }
 
     visit_type_uint64(v, name, &val, errp);
