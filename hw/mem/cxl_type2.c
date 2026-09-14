@@ -424,12 +424,6 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
     }
 
     /*
-     * TODO: For CXL Type 3 devices, this function takes in the host address
-     * H2D address translation is done by cxl_type3_dpa()
-     * For now, assume an identity mapping for address translation
-     */
-
-    /*
      * Check that transaction is nontrivial and not OOB
      * NOTE: dpa_offset + len < dpa_offset checks if the LHS overflows uint64_t
      * Do not consolidate the first two statements into len <= 0
@@ -532,34 +526,35 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
     case OP_COMPLETION: {
         CXLAccelOutstandingReq *req = &ct2d->outstanding[hdr->tag];
 
-        /* Check that we recognize the returned tag */
+        QEMU_LOCK_GUARD(&ct2d->req_lock);
+
+        /*
+         * Check that we recognize the returned tag. Use warn_report_once to
+         * prevent a misbehaving peer from flooding the logs
+         */
         if (hdr->tag == CXL_ACCEL_TAG_INVALID ||
             req->state != CXL_ACCEL_REQ_PENDING) {
-            warn_report("cxl-accel: unexpected completion for tag %u",
-                        hdr->tag);
+            warn_report_once("cxl-accel: unexpected completion for tag %u",
+                             hdr->tag);
             return true; /* keep connection alive, even with bad response */
         }
 
         req->completion_status = hdr->status;
-        req->completion_first8 = 0;
+        req->completion_data = 0;
 
         if (req->opcode == OP_READ) {
             /*
-             * Write into the host's memory at the same offset, and stash the
-             * first eight bytes (or fewer, if len < 8) for test purposes.
+             * Hand the payload back to whoever is waiting on this tag rather
+             * than storing it locally. For a forwarded guest read, the result
+             * is the value of the load. A guest MMIO access is at most 8 bytes,
+             * so a uint64_t completion_data can hold the entire result.
              */
-            memcpy(&req->completion_first8, payload,
-                   MIN(req->len, sizeof(req->completion_first8)));
+            memcpy(&req->completion_data, payload,
+                   MIN(req->len, sizeof(req->completion_data)));
             trace_cxl_accel_read_completion_ack(hdr->tag, hdr->offset,
                                                 hdr->payload_len);
             trace_cxl_accel_read_completion_data(
-                hdr->tag, hdr->offset, hdr->status, req->completion_first8);
-
-            if (!cxl_accel_write_mem(ct2d, req->offset, req->len, payload)) {
-                warn_report("cxl-accel: failed to store read completion at "
-                            "offset %" PRIu64,
-                            hdr->offset);
-            }
+                hdr->tag, hdr->offset, hdr->status, req->completion_data);
         } else {
             /* Write completions have no payload, just log an ack */
             trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->offset,
@@ -574,11 +569,9 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         return false; /* unknown opcode */
     }
 
-    /* Write the completion packet to the scratchpad and add to queue */
-    memcpy(ct2d->tx_scratch, &rsp, sizeof(rsp));
     trace_cxl_accel_completion_sent(rsp.tag, rsp.offset, rsp.status,
                                     rsp.payload_len);
-    cxl_accel_queue_tx(ct2d, rsp.payload_len);
+    cxl_accel_queue_tx(ct2d, &rsp, rsp_payload, rsp.payload_len);
     return true;
 }
 
@@ -662,12 +655,12 @@ static void cxl_accel_read_cb(void *opaque)
 
             /*
              * Execute the operation and, if a completion is owed, push it
-             * onto tx_queue. cxl_accel_handle_frame() stages into
-             * tx_scratch and cxl_accel_queue_tx() copies straight off of
-             * it, so multiple frames handled in this same loop (or one
-             * still being consumed by write_cb()) can't clobber each
-             * other. This removes the need to stall frame processing if
-             * a send is already in flight.
+             * onto tx_queue. Each frame is written into a buffer private to
+             * cxl_accel_handle_frame() and copied onto its own queue entry.
+             * This prevents multiple frames from the same loop (or one still
+             * being consumed by write_cb()) from clobbering each other. This
+             * removes the need to stall frame processing if a send is
+             * already in flight.
              */
             if (!cxl_accel_handle_frame(ct2d, &hdr,
                                         ct2d->rx_buf + sizeof(hdr))) {
@@ -948,7 +941,12 @@ static void cxl_accel_accept(void *opaque)
     ct2d->peer_connected = true;
     ct2d->connect_pending = false;
     trace_cxl_accel_peer_connected(ct2d->socket_path, ct2d->socket_role_str);
-    qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
+
+    /*
+     * Rearm rather than installing a read-only handler: a producer may have
+     * queued frames while there was no peer, and those still need draining.
+     */
+    cxl_accel_rearm_socket(ct2d);
 }
 
 static bool cxl_accel_set_role(CXLAccelDev *ct2d, Error **errp)
@@ -1160,6 +1158,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ct2d->connect_pending = false;
     ct2d->rx_len = 0;
     g_queue_init(&ct2d->tx_queue);
+    ct2d->tx_inflight = NULL;
     ct2d->tx_pos = 0;
     ct2d->reconnect_timer = NULL;
     ct2d->reconnect_attempts = 0;
@@ -1236,8 +1235,15 @@ err_address_space_free:
 static void cxl_accel_exit(PCIDevice *pdev)
 {
     CXLAccelDev *ct2d = CXL_ACCEL(pdev);
-    ct3_exit((PCIDevice *)&ct2d->parent_obj);
+
+    /*
+     * Stop the transport before ct3_exit(), not after. ct3_exit() calls
+     * address_space_destroy() on the backends that cxl_accel_read_mem() and
+     * cxl_accel_write_mem() operate on, and the IOThread can be inside one of
+     * those servicing a peer request right up until it is quiesced.
+     */
     cxl_accel_cleanup_socket_state(ct2d);
+    ct3_exit((PCIDevice *)&ct2d->parent_obj);
 }
 
 /* Accelerator Class Initialization */
@@ -1247,6 +1253,7 @@ static void cxl_accel_class_init(ObjectClass *oc, void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
     PCIDeviceClass *pc = PCI_DEVICE_CLASS(oc);
     CXLAccelClass *cvc = CXL_ACCEL_CLASS(oc);
+    CXLType3Class *t3c = CXL_TYPE3_CLASS(oc);
 
     pc->realize = cxl_accel_realize;
     pc->exit = cxl_accel_exit;
@@ -1268,6 +1275,15 @@ static void cxl_accel_class_init(ObjectClass *oc, void *data)
     cvc->get_lsa = ct2d_get_lsa;
     cvc->set_lsa = ct2d_set_lsa;
     cvc->set_cacheline = ct2d_set_cacheline;
+
+    /*
+     * Override the Type 3 handlers so the CXL.mem window is forwarded to the
+     * peer process instead of resolving against this device's own backing
+     * store. The backing store stays, since that is what the peer reads and
+     * writes.
+     */
+    t3c->read = cxl_accel_mmio_read;
+    t3c->write = cxl_accel_mmio_write;
 }
 
 static const TypeInfo cxl_accel_dev_info = {

@@ -84,9 +84,8 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
         .payload_len = len,
     };
 
-    memcpy(ct2d->tx_scratch, &req, sizeof(req));
     trace_cxl_accel_read_request_sent(req.tag, offset, len);
-    cxl_accel_queue_tx(ct2d, 0);
+    cxl_accel_queue_tx(ct2d, &req, NULL, 0);
 }
 
 /*

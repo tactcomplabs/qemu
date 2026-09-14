@@ -373,6 +373,17 @@ struct CXLType3Class {
                     uint64_t offset);
     bool (*set_cacheline)(CXLType3Dev *ct3d, uint64_t dpa_offset,
                           uint8_t *data);
+
+    /*
+     * CXL.mem window access, dispatched from the machine's fixed memory
+     * window (cxl_read_cfmws()/cxl_write_cfmws(), hw/cxl/cxl-host.c). Type 3
+     * resolves the HPA against its own host memory backend; cxl-accel
+     * overrides these to forward the access to its peer QEMU process.
+     */
+    MemTxResult (*read)(PCIDevice *d, hwaddr host_addr, uint64_t *data,
+                        unsigned size, MemTxAttrs attrs);
+    MemTxResult (*write)(PCIDevice *d, hwaddr host_addr, uint64_t data,
+                         unsigned size, MemTxAttrs attrs);
 };
 
 /*
@@ -442,15 +453,43 @@ typedef enum CXLAccelReqState {
     CXL_ACCEL_REQ_COMPLETE,
 } CXLAccelReqState;
 
+/*
+ * How long a request may stay PENDING before the watchdog gives up on it.
+ * See cxl_accel_watchdog_cb() in cxl_type2.c for why an unbounded wait is
+ * not an option.
+ */
+#define CXL_ACCEL_REQ_TIMEOUT_MS   5000
+#define CXL_ACCEL_WATCHDOG_TICK_MS 1000
+
 /* Data to store inside outgoing request table in device */
 typedef struct CXLAccelOutstandingReq {
     CXLAccelReqState state;
     uint8_t opcode; /* OP_READ/OP_WRITE that allocated this tag */
     uint64_t offset;
     uint32_t len;
-    uint8_t completion_status;  /* valid only when state == COMPLETE */
-    uint64_t completion_first8; /* valid only when state == COMPLETE */
+    uint8_t completion_status; /* valid only when state == COMPLETE */
+
+    /*
+     * Result of the operation, valid only when state == COMPLETE. A guest
+     * MMIO access is at most 8 bytes wide (cfmws_ops caps impl.max_access_size
+     * at 8), so this doubles as the return-value slot for the forwarding
+     * read path; a wider request keeps only its first 8 bytes.
+     */
+    uint64_t completion_data;
+
+    /*
+     * Signalled once state becomes COMPLETE, so a thread blocked in the
+     * forwarding MMIO callback can be woken by whoever resolves the request:
+     * the completion handler, the connection-drop path, or the watchdog.
+     */
+    QemuEvent complete;
+
+    /* Deadline in QEMU_CLOCK_REALTIME ms; valid only when state == PENDING */
+    int64_t deadline_ms;
 } CXLAccelOutstandingReq;
+
+/* Defined in hw/mem/cxl_type2.c; only ever handled by pointer out here */
+typedef struct CXLAccelTxFrame CXLAccelTxFrame;
 
 struct CXLAccelDev {
     /* private */
@@ -472,14 +511,26 @@ struct CXLAccelDev {
      * than a single buffer) is needed because more than one frame can
      * become ready to send before write_cb() finishes draining the
      * previous one (e.g. this side owes the peer a completion while also
-     * wanting to initiate its own request); Contains heap-allocated
+     * wanting to initiate its own request). Contains heap-allocated
      * CXLAccelTxFrame* (see cxl_type2.c).
+     *
+     * Guarded by tx_lock: producers are the transport IOThread (completions
+     * it owes the peer) and any vCPU thread whose guest touched the CXL
+     * window, so pushes can genuinely race the IOThread's drain.
      */
     GQueue tx_queue;
-    size_t tx_pos; /* bytes of the head frame already sent */
+    QemuMutex tx_lock;
 
-    /* Scratchpad for composing frames before adding to tx_queue */
-    uint8_t tx_scratch[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+    /*
+     * The frame currently being written to the socket. It is popped off
+     * tx_queue before the first send() and belongs exclusively to the
+     * transport IOThread until it is fully sent, so a concurrent
+     * cxl_accel_clear_tx_queue() cannot free it mid-transmission and leave
+     * a half-written frame on the wire. Not guarded by tx_lock; only the
+     * IOThread ever touches these two fields.
+     */
+    CXLAccelTxFrame *tx_inflight;
+    size_t tx_pos; /* bytes of tx_inflight already sent */
 
     /*
      * Outstanding request table, indexed by tag. The tag life cycle works as
@@ -526,7 +577,7 @@ struct CXLAccelClass {
  * Function declarations for cxl_type3.c
  * Move here, so that cxl_type2.c can look like
  *  void my_func(CXLAccelDev *ct2d) {
- *      my_func(ct2d->parent_dev);
+ *      my_func(ct2d->parent_obj);
  *      // do Type-2 specific stuff here
  *  }
  * instead of copying the entire definition
@@ -568,9 +619,10 @@ void ct3d_registers(void);
 /*
  * Function declarations for cxl_type2.c, exported so that
  * hw/mem/cxl_type2_test.c (the cxl-accel-test QOM subclass used only by
- * tests/qtest/cxl-type2-test.c) can drive them without duplicating logic.
+ * tests/qtest/cxl-type2-test.c) can use them without duplicating logic.
  */
-void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t len);
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, const struct cxl_accel_msg_hdr *hdr,
+                        const void *payload, uint32_t len);
 bool cxl_accel_write_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
                          const uint8_t *data);
 bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
@@ -578,11 +630,6 @@ bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
 bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
                          uint32_t len, uint8_t *tag_out);
 void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag);
-
-MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
-                           unsigned size, MemTxAttrs attrs);
-MemTxResult cxl_type3_write(PCIDevice *d, hwaddr host_addr, uint64_t data,
-                            unsigned size, MemTxAttrs attrs);
 
 uint64_t cxl_device_get_timestamp(CXLDeviceState *cxlds);
 
