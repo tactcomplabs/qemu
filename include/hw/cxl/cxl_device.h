@@ -487,10 +487,18 @@ typedef struct CXLAccelOutstandingReq {
      */
     QemuEvent complete;
 
-    bool has_waiter; /* is there a thread currently waiting on this request? */
+    /* true if there is a current thread waiting on this result */
+    bool has_waiter;
 
     /* Deadline in QEMU_CLOCK_REALTIME ms; valid only when state == PENDING */
     int64_t deadline_ms;
+
+    /*
+     * Connection id, incremented every time the connection is dropped and
+     * re-established See cxl_accel_close_peer() for why we keep track of this
+     */
+    uint32_t conn_id;
+
 } CXLAccelOutstandingReq;
 
 /* Defined in hw/mem/cxl_type2.c; only ever handled by pointer out here */
@@ -559,6 +567,7 @@ struct CXLAccelDev {
      */
     CXLAccelOutstandingReq outstanding[CXL_ACCEL_TAG_COUNT];
     uint8_t next_tag_hint;
+    uint32_t curr_conn_id;
     QemuMutex req_lock;
 
     /*

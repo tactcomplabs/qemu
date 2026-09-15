@@ -11,8 +11,8 @@
 #include "sysemu/hostmem.h"
 #include "trace.h"
 #include "qapi/error.h"
-#include "qemu/module.h"
 #include "qemu/error-report.h"
+#include "qemu/module.h"
 #include "qemu/main-loop.h"
 #include "qemu/sockets.h"
 #include "qemu/timer.h"
@@ -404,8 +404,14 @@ static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
     }
     cxl_accel_drop_inflight(ct2d);
 
-    if (should_reconnect && ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
-        cxl_accel_arm_reconnect_timer(ct2d);
+    if (should_reconnect) {
+        WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+        {
+            ct2d->curr_conn_id++;
+        }
+        if (ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
+            cxl_accel_arm_reconnect_timer(ct2d);
+        }
     }
 }
 
@@ -935,6 +941,8 @@ bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
         req->completion_data = 0;
         req->deadline_ms =
             qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + CXL_ACCEL_REQ_TIMEOUT_MS;
+        req->conn_id = ct2d->curr_conn_id;
+        req->has_waiter = true;
 
         /*
          * Arm the entry's event while still holding req_lock and before the
@@ -1044,13 +1052,12 @@ static MemTxResult cxl_accel_mmio_access(PCIDevice *d, hwaddr host_addr,
     }
 
     /*
-     * Wait until transaction is sent and completion returned. Loop until
-     * req->state is marked complete instead of relying solely on
+     * Wait until transaction is sent and completion returned. Loop while
+     * req->state is pending instead of relying solely on
      * qemu_event_wait(). This prevents premature continuation due to a spurious
      * futex wakeup inside qemu_event_wait().
      */
     qemu_mutex_lock(&ct2d->req_lock);
-    req->has_waiter = true;
     while (req->state == CXL_ACCEL_REQ_PENDING) {
         qemu_mutex_unlock(&ct2d->req_lock);
         qemu_event_wait(&req->complete);
@@ -1116,25 +1123,30 @@ static MemTxResult cxl_accel_mmio_write(PCIDevice *d, hwaddr host_addr,
 static void cxl_accel_watchdog_cb(void *opaque)
 {
     CXLAccelDev *ct2d = opaque;
-    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
-    bool expired = false;
+    const int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    bool reset_conn = false;
 
     WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
     {
         for (int i = 1; i < CXL_ACCEL_TAG_COUNT; i++) {
             CXLAccelOutstandingReq *req = &ct2d->outstanding[i];
-
             if (req->state == CXL_ACCEL_REQ_PENDING &&
                 now >= req->deadline_ms) {
                 req->state = CXL_ACCEL_REQ_COMPLETE;
                 req->completion_status = STATUS_ERR_CONN;
                 qemu_event_set(&req->complete);
-                expired = true;
+                reset_conn |= (req->conn_id == ct2d->curr_conn_id);
             }
         }
     }
 
-    if (expired) {
+    /*
+     * Only reset the connection if a request associated with the current
+     * connection timed out. Given that it is possible that a timeout occurs
+     * from a request on an earlier connection, tearing down the current
+     * connection would be inappropriate.
+     */
+    if (reset_conn) {
         trace_cxl_accel_peer_disconnected(ct2d->socket_path,
                                           "request timed out", true);
         cxl_accel_close_peer(ct2d, true);
@@ -1589,6 +1601,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ct2d->listen_fd = -1;
     memset(&ct2d->outstanding, 0, sizeof(ct2d->outstanding));
     ct2d->next_tag_hint = 1;
+    ct2d->curr_conn_id = 0;
 
     qemu_mutex_init(&ct2d->req_lock);
     qemu_mutex_init(&ct2d->tx_lock);
