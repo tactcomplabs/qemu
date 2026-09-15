@@ -402,6 +402,7 @@ static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
     {
         cxl_accel_clear_tx_queue(ct2d);
     }
+    cxl_accel_drop_inflight(ct2d);
 
     if (should_reconnect && ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
         cxl_accel_arm_reconnect_timer(ct2d);
@@ -616,12 +617,15 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
              * is the value of the load. A guest MMIO access is at most 8 bytes,
              * so a uint64_t completion_data can hold the entire result.
              */
-            memcpy(&req->completion_data, payload,
-                   MIN(req->len, sizeof(req->completion_data)));
+            if (hdr->status == STATUS_OK) {
+                memcpy(&req->completion_data, payload,
+                       MIN(req->len, sizeof(req->completion_data)));
+            }
             trace_cxl_accel_read_completion_ack(hdr->tag, hdr->offset,
                                                 hdr->payload_len);
             trace_cxl_accel_read_completion_data(
                 hdr->tag, hdr->offset, hdr->status, req->completion_data);
+
         } else {
             /* Write completions have no payload, just log an ack */
             trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->offset,
@@ -856,6 +860,7 @@ static void cxl_accel_tx_bh_cb(void *opaque)
          * already resolved with STATUS_ERR_CONN by the path that dropped the
          * link, so just release the memory.
          */
+        cxl_accel_invalidate_pending_reqs(ct2d);
         WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
         {
             cxl_accel_clear_tx_queue(ct2d);
@@ -965,7 +970,7 @@ void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag)
  * Called from whichever thread dispatched the access. This can be a vCPU under
  * KVM or the main thread for a monitor/qtest access. Blocking it is safe
  * because the peer's traffic is serviced by the transport IOThread, never by
- * the thread stalled here: if this guest is waiting on the peer while the
+ * the thread stalled here. If this guest is waiting on the peer while the
  * peer's guest is concurrently waiting on us, both sides' IOThreads keep
  * answering and the cycle resolves. That is also why hw/remote/proxy.c's much
  * simpler send-then-recv-on-the-calling-thread transport cannot be reused here;
@@ -1045,7 +1050,8 @@ static MemTxResult cxl_accel_mmio_access(PCIDevice *d, hwaddr host_addr,
      * futex wakeup inside qemu_event_wait().
      */
     qemu_mutex_lock(&ct2d->req_lock);
-    while (req->state != CXL_ACCEL_REQ_COMPLETE) {
+    req->has_waiter = true;
+    while (req->state == CXL_ACCEL_REQ_PENDING) {
         qemu_mutex_unlock(&ct2d->req_lock);
         qemu_event_wait(&req->complete);
         qemu_mutex_lock(&ct2d->req_lock);
@@ -1054,6 +1060,7 @@ static MemTxResult cxl_accel_mmio_access(PCIDevice *d, hwaddr host_addr,
     result = req->completion_data;
     /* Inline cxl_accel_tag_free(), since req_lock is not recursive */
     req->state = CXL_ACCEL_REQ_FREE;
+    req->has_waiter = false;
     qemu_mutex_unlock(&ct2d->req_lock);
 
     if (had_bql) {
@@ -1160,10 +1167,12 @@ static void cxl_accel_transport_reset_bh(void *opaque)
      */
     WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
     {
-        for (int i = 1; i < CXL_ACCEL_TAG_COUNT; i++) {
-            ct2d->outstanding[i].state = CXL_ACCEL_REQ_FREE;
+        for (int i = CXL_ACCEL_TAG_COUNT - 1; i >= 0; i--) {
+            if (!ct2d->outstanding[i].has_waiter) {
+                ct2d->outstanding[i].state = CXL_ACCEL_REQ_FREE;
+                ct2d->next_tag_hint = i;
+            }
         }
-        ct2d->next_tag_hint = 1;
     }
 
     cxl_accel_rearm_socket(ct2d);
@@ -1411,7 +1420,6 @@ static void cxl_accel_quiesce_bh(void *opaque)
     trace_cxl_accel_peer_disconnected(ct2d->socket_path, "device teardown",
                                       false);
     cxl_accel_close_peer(ct2d, false);
-    cxl_accel_drop_inflight(ct2d);
 
     if (ct2d->reconnect_timer) {
         timer_free(ct2d->reconnect_timer);
@@ -1610,6 +1618,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 
         ct2d->iothread = iothread_create(iothread_id, errp);
         if (!ct2d->iothread) {
+            cxl_accel_cleanup_socket_state(ct2d);
             return;
         }
         ct2d->owns_iothread = true;

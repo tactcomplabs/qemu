@@ -487,6 +487,8 @@ typedef struct CXLAccelOutstandingReq {
      */
     QemuEvent complete;
 
+    bool has_waiter; /* is there a thread currently waiting on this request? */
+
     /* Deadline in QEMU_CLOCK_REALTIME ms; valid only when state == PENDING */
     int64_t deadline_ms;
 } CXLAccelOutstandingReq;
