@@ -373,6 +373,38 @@ static void cxl_accel_test_get_verify_first8(Object *obj, Visitor *v,
 }
 
 /*
+ * QOM property setter (called by `qom-set`): program and commit HDM decoder 0
+ * to map [base, base + mem_size) onto this device's backend with no interleave
+ * (IW=0, IG=0), so cxl_type3_dpa() resolves a CFMW host address to
+ * host_addr - base. This stands in for the decoder programming a guest kernel
+ * would normally do, letting a qtest drive qtest_readq/writeq against the CFMW
+ * and reach the real MMIO-forwarding path (cxl_accel_mmio_access) with no
+ * guest. `base` must be the CFMW HPA the window is mapped at.
+ */
+static void cxl_accel_test_set_commit_decoder(Object *obj, Visitor *v,
+                                              const char *name, void *opaque,
+                                              Error **errp)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(obj);
+    CXLType3Dev *ct3d = &ct2d->parent_obj;
+    uint32_t *cache_mem = ct3d->cxl_cstate.crb.cache_mem_registers;
+    uint64_t size = ct3d->cxl_dstate.mem_size;
+    uint64_t base;
+
+    if (!visit_type_uint64(v, name, &base, errp)) {
+        return;
+    }
+
+    cache_mem[R_CXL_HDM_DECODER0_BASE_LO] = (uint32_t)base;
+    cache_mem[R_CXL_HDM_DECODER0_BASE_HI] = (uint32_t)(base >> 32);
+    cache_mem[R_CXL_HDM_DECODER0_SIZE_LO] = (uint32_t)size;
+    cache_mem[R_CXL_HDM_DECODER0_SIZE_HI] = (uint32_t)(size >> 32);
+    cache_mem[R_CXL_HDM_DECODER0_CTRL] = 0; /* IW=0, IG=0, uncommitted */
+
+    hdm_decoder_commit(ct3d, 0);
+}
+
+/*
  * QOM property getter (called by `qom-get`): whether the device currently has
  * a live peer connection. Lets a qtest that plays the peer itself (over a raw
  * socket) wait until the device-role client's connect() has landed before
@@ -415,6 +447,8 @@ static void cxl_accel_test_instance_init(Object *obj)
                         cxl_accel_test_get_verify_first8, NULL, NULL, NULL);
     object_property_add(obj, "x-cxl-accel-peer-connected", "bool",
                         cxl_accel_test_get_peer_connected, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-commit-decoder", "uint64", NULL,
+                        cxl_accel_test_set_commit_decoder, NULL, NULL);
 }
 
 static const TypeInfo cxl_accel_test_info = {

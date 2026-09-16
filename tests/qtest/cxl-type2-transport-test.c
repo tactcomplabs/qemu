@@ -2,11 +2,11 @@
  * QTest testcases for the cxl-accel transport teardown/error paths
  *
  * Unlike cxl-type2-read-write-test.c, which pairs two real QEMU instances that
- * always answer each other correctly, these tests make the *test process* the
- * peer. It binds/listens the Unix socket itself and speaks the 15-byte wire
+ * always answer each other correctly, these tests make the test process itself
+ * the peer. It binds/listens the Unix socket itself and writes the wire
  * protocol by hand, so it can drive the adversarial cases a well-behaved peer
- * never produces: a malformed frame, an abrupt disconnect, a peer that never
- * answers (watchdog), and tag exhaustion. QEMU-under-test runs a single
+ * never produces (e.g. a malformed frame, an abrupt disconnect, a peer that
+ * never answers (watchdog), and tag exhaustion). QEMU-under-test runs a single
  * cxl-accel-test device in the "device" (client) role, which is the initiator
  * that owns the x-cxl-accel-* properties.
  *
@@ -131,11 +131,11 @@ static uint8_t poll_tag_completion(QTestState *qts, uint8_t tag, int timeout_s)
 {
     gint64 deadline =
         g_get_monotonic_time() + (gint64)timeout_s * G_TIME_SPAN_SECOND;
-    uint64_t status;
+    uint64_t status = STATUS_PENDING;
 
     qom_set_uint(qts, "x-cxl-accel-completion-query-tag", tag);
-    while ((status = qom_get_uint(qts, "x-cxl-accel-completion-status")) ==
-           STATUS_PENDING) {
+    while (status == STATUS_PENDING) {
+        status = qom_get_uint(qts, "x-cxl-accel-completion-status");
         g_assert_cmpint(g_get_monotonic_time(), <, deadline);
         g_usleep(1000);
     }
@@ -343,7 +343,7 @@ static void test_peer_disconnect(void)
 /*
  * A connected-but-silent peer must not hang a request forever. The watchdog
  * gives up after CXL_ACCEL_REQ_TIMEOUT_MS and fails it with STATUS_ERR_CONN.
- * Slow (waits > 5s), so it only runs under g_test_slow().
+ * This is slow (waits > 5s), so it only runs under g_test_slow().
  */
 static void test_watchdog_timeout(void)
 {
@@ -377,8 +377,8 @@ static void test_watchdog_timeout(void)
 
 /*
  * With every request left outstanding (peer never answers), the allocator must
- * hand out all 255 usable tags and then refuse further requests rather than
- * block: tag exhaustion fails the access.
+ * hand out all 255 usable tags and then refuse subsequent requests rather than
+ * block.
  */
 static void test_tag_exhaustion(void)
 {

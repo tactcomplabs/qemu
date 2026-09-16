@@ -94,6 +94,57 @@ static uint64_t qom_get_uint(QTestState *qts, const char *property)
     return val;
 }
 
+static bool qom_get_bool(QTestState *qts, const char *property)
+{
+    QDict *response = qtest_qmp(qts,
+                                "{ 'execute': 'qom-get', 'arguments': "
+                                "{ 'path': %s, 'property': %s } }",
+                                DEV_PATH, property);
+    bool val;
+
+    g_assert_true(qdict_haskey(response, "return"));
+    val = qdict_get_bool(response, "return");
+    qobject_unref(response);
+    return val;
+}
+
+/* Bounded wait until the device reports its peer connection is up. */
+static void wait_peer_connected(QTestState *qts)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+
+    while (!qom_get_bool(qts, "x-cxl-accel-peer-connected")) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+}
+
+/*
+ * Find the HPA the CXL fixed memory window is mapped at by parsing the flat
+ * memory tree, rather than hardcoding an address that shifts with the machine
+ * config. The CFMW MemoryRegion is named "cxl-fixed-memory-region".
+ */
+static uint64_t discover_cfmw_base(QTestState *qts)
+{
+    g_autofree char *out = qtest_hmp(qts, "info mtree -f");
+    g_auto(GStrv) lines = g_strsplit(out, "\n", -1);
+
+    for (int i = 0; lines[i]; i++) {
+        /*
+         * The HMP line we're searching for will look like:
+         * addr_start-addr_end (prio 0, i/o): cxl-fixed-memory-region
+         */
+        if (strstr(lines[i], "cxl-fixed-memory-region")) {
+            const char *p = lines[i];
+            while (*p == ' ') {
+                p++;
+            }
+            return g_ascii_strtoull(p, NULL, 16);
+        }
+    }
+    g_assert_not_reached();
+}
+
 /*
  * Select `tag` via x-cxl-accel-completion-query-tag and poll
  * x-cxl-accel-completion-status until that specific tag's request
@@ -104,11 +155,11 @@ static uint64_t qom_get_uint(QTestState *qts, const char *property)
 static uint8_t poll_tag_completion(QTestState *qts, uint8_t tag)
 {
     gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
-    uint64_t status;
+    uint64_t status = STATUS_PENDING;
 
     qom_set_uint(qts, "x-cxl-accel-completion-query-tag", tag);
-    while ((status = qom_get_uint(qts, "x-cxl-accel-completion-status")) ==
-           STATUS_PENDING) {
+    while (status == STATUS_PENDING) {
+        status = qom_get_uint(qts, "x-cxl-accel-completion-status");
         g_assert_cmpint(g_get_monotonic_time(), <, deadline);
         g_usleep(1000);
     }
@@ -351,7 +402,7 @@ static void test_bidirectional_reads(void)
     g_autofree char *dev_cmd =
         g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
     /* Distinct offsets with differing low bytes so the two patterns differ. */
-    const uint64_t off_host = 0x1000, off_dev = 0x2020;
+    const uint64_t off_host = 0x1010, off_dev = 0x2020;
     QTestState *host, *dev;
     uint8_t tag_d, tag_h;
 
@@ -414,12 +465,14 @@ static void test_d2h_concurrent_many(void)
     host = qtest_init(host_cmd);
     dev = qtest_init(dev_cmd);
 
+    /* Seed the MANY_COUNT blocks on the host */
     for (int i = 0; i < MANY_COUNT; i++) {
         uint64_t off = MANY_BASE + (uint64_t)i * MANY_STRIDE;
         qom_set_uint(host, "x-cxl-accel-len", SEED_LEN);
         qom_set_uint(host, "x-cxl-accel-seed", off);
     }
 
+    /* Seed the MANY_COUNT blocks on the device */
     for (int i = 0; i < MANY_COUNT; i++) {
         uint64_t off = MANY_BASE + (uint64_t)i * MANY_STRIDE;
         qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
@@ -428,13 +481,12 @@ static void test_d2h_concurrent_many(void)
     }
 
     /* Resolve in reverse of issue order to prove tag-based demux at scale. */
-    uint64_t off = MANY_BASE + (MANY_COUNT - 1) * MANY_STRIDE;
     for (int i = MANY_COUNT - 1; i >= 0; i--) {
+        uint64_t off = MANY_BASE + (uint64_t)i * MANY_STRIDE;
         g_assert_cmpint(poll_tag_completion(dev, tags[i]), ==, STATUS_OK);
         g_assert_cmphex(qom_get_uint(dev, "x-cxl-accel-completion-first8"), ==,
                         expected_first8(off));
         qom_set_uint(dev, "x-cxl-accel-release-tag", tags[i]);
-        off -= MANY_STRIDE;
     }
 
     qtest_quit(dev);
@@ -480,6 +532,50 @@ static void test_shared_iothread_roundtrip(void)
     rmdir(tmpdir);
 }
 
+/*
+ * Test the MMIO-forwarding path instead of the injected test properties. It
+ * commits the device's HDM decoder, then does a genuine qtest_readq/writeq
+ * against the CFMW. This traps into cxl_accel_mmio_access(), which allocates a
+ * tag, queues the frame, drops the BQL and blocks on the per-tag QemuEvent
+ * until the transport IOThread wakes it with the peer's completion.
+ */
+static void test_d2h_mmio_roundtrip(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    g_autofree char *host_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+    g_autofree char *dev_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+    const uint64_t wval = 0x1122334455667788ULL;
+    QTestState *host, *dev;
+    uint64_t base;
+
+    host = qtest_init(host_cmd);
+    dev = qtest_init(dev_cmd);
+    wait_peer_connected(dev);
+
+    /* Map the device's CFMW window onto its backend so DPA translation works */
+    base = discover_cfmw_base(dev);
+    qom_set_uint(dev, "x-cxl-accel-commit-decoder", base);
+
+    /* Host seeds offset 0; a forwarded read of the CFMW returns that pattern */
+    qom_set_uint(host, "x-cxl-accel-len", 8);
+    qom_set_uint(host, "x-cxl-accel-seed", 0);
+    g_assert_cmphex(qtest_readq(dev, base), ==, expected_first8(0));
+
+    /* A forwarded write lands in the host's backend; verify it there. */
+    qtest_writeq(dev, base, wval);
+    qom_set_uint(host, "x-cxl-accel-len", 8);
+    qom_set_uint(host, "x-cxl-accel-verify", 0);
+    g_assert_cmphex(qom_get_uint(host, "x-cxl-accel-verify-first8"), ==, wval);
+
+    qtest_quit(dev);
+    qtest_quit(host);
+    unlink(sock_path);
+    rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -494,5 +590,6 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/type2/d2h_concurrent_many", test_d2h_concurrent_many);
     qtest_add_func("/cxl/type2/shared_iothread_roundtrip",
                    test_shared_iothread_roundtrip);
+    qtest_add_func("/cxl/type2/d2h_mmio_roundtrip", test_d2h_mmio_roundtrip);
     return g_test_run();
 }
