@@ -17,15 +17,32 @@
 #include "qapi/qmp/qdict.h"
 #include "qapi/qmp/qnum.h"
 
-#define QEMU_ACCEL_CMD                                                         \
+/* Common machine/topology fragment shared by every launch below. */
+#define QEMU_ACCEL_MACHINE                                                     \
     "-machine q35,cxl=on "                                                     \
     "-device pxb-cxl,id=cxl.0,bus=pcie.0,bus_nr=52 "                           \
     "-M cxl-fmw.0.targets.0=cxl.0,cxl-fmw.0.size=4G "                          \
     "-device cxl-rp,id=rp0,bus=cxl.0,chassis=0,slot=0 "                        \
     "-object memory-backend-ram,id=cxl-mem0,size=256M "                        \
-    "-object memory-backend-ram,id=cxl-lsa0,size=1M "                          \
+    "-object memory-backend-ram,id=cxl-lsa0,size=1M "
+
+/* %s = socket path, %s = socket role ("host"/"device") */
+#define QEMU_ACCEL_CMD                                                         \
+    QEMU_ACCEL_MACHINE                                                         \
     "-device cxl-accel-test,bus=rp0,memdev=cxl-mem0,lsa=cxl-lsa0,id=dev0,"     \
     "socket-path=%s,socket-role=%s"
+
+/*
+ * Same as QEMU_ACCEL_CMD but binds the device's transport to a user-supplied
+ * IOThread instead of the private one realize() would otherwise create, so the
+ * "iothread" link property (owns_iothread == false path) gets exercised.
+ * %s = socket path, %s = socket role.
+ */
+#define QEMU_ACCEL_IOTHREAD_CMD                                                \
+    QEMU_ACCEL_MACHINE                                                         \
+    "-object iothread,id=cxlio "                                               \
+    "-device cxl-accel-test,bus=rp0,memdev=cxl-mem0,lsa=cxl-lsa0,id=dev0,"     \
+    "socket-path=%s,socket-role=%s,iothread=cxlio"
 
 #define DEV_PATH "/machine/peripheral/dev0"
 
@@ -34,7 +51,11 @@
 #define SEED_LEN       37     /* arbitrary value */
 #define SEED_BYTE      0x42   /* same as cxl_type2_test.c */
 #define STATUS_OK      0
+#define STATUS_ERR_IO  0x02 /* same as cxl_type2.c */
 #define STATUS_PENDING 0xFF /* same as cxl_type2_test.c */
+
+/* An offset past the 256M backend, so the peer fails the access as OOB. */
+#define OOB_OFFSET (512UL * 1024 * 1024)
 
 static uint64_t expected_first8(uint64_t offset)
 {
@@ -274,6 +295,191 @@ static void test_d2h_concurrent_writes(void)
     rmdir(tmpdir);
 }
 
+/*
+ * A read and a write to an offset past the backend must both come back with a
+ * non-OK completion status rather than being silently reported as OK. The peer
+ * fails the access in cxl_accel_dpa_to_as() and returns STATUS_ERR_IO. This is
+ * currently the only test covering completions carrying a status error.
+ */
+static void test_d2h_oob_status(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    g_autofree char *host_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+    g_autofree char *dev_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+    QTestState *host, *dev;
+    uint8_t tag;
+
+    host = qtest_init(host_cmd);
+    dev = qtest_init(dev_cmd);
+
+    qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(dev, "x-cxl-accel-read", OOB_OFFSET);
+    tag = qom_get_uint(dev, "x-cxl-accel-last-request-tag");
+    g_assert_cmpint(poll_tag_completion(dev, tag), ==, STATUS_ERR_IO);
+    qom_set_uint(dev, "x-cxl-accel-release-tag", tag);
+
+    qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(dev, "x-cxl-accel-write", OOB_OFFSET);
+    tag = qom_get_uint(dev, "x-cxl-accel-last-request-tag");
+    g_assert_cmpint(poll_tag_completion(dev, tag), ==, STATUS_ERR_IO);
+    qom_set_uint(dev, "x-cxl-accel-release-tag", tag);
+
+    qtest_quit(dev);
+    qtest_quit(host);
+    unlink(sock_path);
+    rmdir(tmpdir);
+}
+
+/*
+ * Both roles initiate at once: the device reads the host's seeded memory while
+ * the host concurrently reads the device's seeded memory. Each side is
+ * simultaneously an initiator (blocked on its own tag) and a responder
+ * (servicing the peer's read on its IOThread). This is the symmetric-peer case
+ * the transport is designed around. Inbound requests are handled by the
+ * IOThread, never on the thread that is itself waiting on the peer, so the two
+ * outstanding reads cannot deadlock each other.
+ */
+static void test_bidirectional_reads(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    g_autofree char *host_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+    g_autofree char *dev_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+    /* Distinct offsets with differing low bytes so the two patterns differ. */
+    const uint64_t off_host = 0x1000, off_dev = 0x2020;
+    QTestState *host, *dev;
+    uint8_t tag_d, tag_h;
+
+    host = qtest_init(host_cmd);
+    dev = qtest_init(dev_cmd);
+
+    /* Each side seeds its own local memory with a recognizable pattern. */
+    qom_set_uint(host, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(host, "x-cxl-accel-seed", off_host);
+    qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(dev, "x-cxl-accel-seed", off_dev);
+
+    /* Issue both reads before waiting on either, so they overlap in flight. */
+    qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(dev, "x-cxl-accel-read", off_host);
+    tag_d = qom_get_uint(dev, "x-cxl-accel-last-request-tag");
+    qom_set_uint(host, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(host, "x-cxl-accel-read", off_dev);
+    tag_h = qom_get_uint(host, "x-cxl-accel-last-request-tag");
+
+    /* The device read returns the host's pattern... */
+    g_assert_cmpint(poll_tag_completion(dev, tag_d), ==, STATUS_OK);
+    g_assert_cmphex(qom_get_uint(dev, "x-cxl-accel-completion-first8"), ==,
+                    expected_first8(off_host));
+    qom_set_uint(dev, "x-cxl-accel-release-tag", tag_d);
+
+    /* ...and the host read returns the device's pattern. */
+    g_assert_cmpint(poll_tag_completion(host, tag_h), ==, STATUS_OK);
+    g_assert_cmphex(qom_get_uint(host, "x-cxl-accel-completion-first8"), ==,
+                    expected_first8(off_dev));
+    qom_set_uint(host, "x-cxl-accel-release-tag", tag_h);
+
+    qtest_quit(dev);
+    qtest_quit(host);
+    unlink(sock_path);
+    rmdir(tmpdir);
+}
+
+/*
+ * Spam many reads at once and resolve them in reverse order. This stresses
+ * the tag allocator, the outstanding[] table, tx_queue draining and per-tag
+ * completion demux far past the two-outstanding case, while staying under the
+ * 255-tag ceiling.
+ */
+#define MANY_COUNT  200
+#define MANY_BASE   0x10000
+#define MANY_STRIDE 0x1000 /* > SEED_LEN, so seeded regions never overlap */
+
+static void test_d2h_concurrent_many(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    g_autofree char *host_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+    g_autofree char *dev_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+    QTestState *host, *dev;
+    uint8_t tags[MANY_COUNT];
+
+    host = qtest_init(host_cmd);
+    dev = qtest_init(dev_cmd);
+
+    for (int i = 0; i < MANY_COUNT; i++) {
+        uint64_t off = MANY_BASE + (uint64_t)i * MANY_STRIDE;
+        qom_set_uint(host, "x-cxl-accel-len", SEED_LEN);
+        qom_set_uint(host, "x-cxl-accel-seed", off);
+    }
+
+    for (int i = 0; i < MANY_COUNT; i++) {
+        uint64_t off = MANY_BASE + (uint64_t)i * MANY_STRIDE;
+        qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
+        qom_set_uint(dev, "x-cxl-accel-read", off);
+        tags[i] = qom_get_uint(dev, "x-cxl-accel-last-request-tag");
+    }
+
+    /* Resolve in reverse of issue order to prove tag-based demux at scale. */
+    uint64_t off = MANY_BASE + (MANY_COUNT - 1) * MANY_STRIDE;
+    for (int i = MANY_COUNT - 1; i >= 0; i--) {
+        g_assert_cmpint(poll_tag_completion(dev, tags[i]), ==, STATUS_OK);
+        g_assert_cmphex(qom_get_uint(dev, "x-cxl-accel-completion-first8"), ==,
+                        expected_first8(off));
+        qom_set_uint(dev, "x-cxl-accel-release-tag", tags[i]);
+        off -= MANY_STRIDE;
+    }
+
+    qtest_quit(dev);
+    qtest_quit(host);
+    unlink(sock_path);
+    rmdir(tmpdir);
+}
+
+/*
+ * Repeat a basic read round-trip with both processes binding their transport
+ * to a user-supplied IOThread (the "iothread" link property) rather than the
+ * private one realize() creates. Exercises the owns_iothread == false setup and
+ * teardown that the default-launch tests never reach.
+ */
+static void test_shared_iothread_roundtrip(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    g_autofree char *host_cmd =
+        g_strdup_printf(QEMU_ACCEL_IOTHREAD_CMD, sock_path, "host");
+    g_autofree char *dev_cmd =
+        g_strdup_printf(QEMU_ACCEL_IOTHREAD_CMD, sock_path, "device");
+    QTestState *host, *dev;
+    uint8_t tag;
+
+    host = qtest_init(host_cmd);
+    dev = qtest_init(dev_cmd);
+
+    qom_set_uint(host, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(host, "x-cxl-accel-seed", SEED_OFFSET);
+    qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(dev, "x-cxl-accel-read", SEED_OFFSET);
+    tag = qom_get_uint(dev, "x-cxl-accel-last-request-tag");
+
+    g_assert_cmpint(poll_tag_completion(dev, tag), ==, STATUS_OK);
+    g_assert_cmphex(qom_get_uint(dev, "x-cxl-accel-completion-first8"), ==,
+                    expected_first8(SEED_OFFSET));
+    qom_set_uint(dev, "x-cxl-accel-release-tag", tag);
+
+    qtest_quit(dev);
+    qtest_quit(host);
+    unlink(sock_path);
+    rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -283,5 +489,10 @@ int main(int argc, char **argv)
                    test_d2h_concurrent_reads);
     qtest_add_func("/cxl/type2/d2h_concurrent_writes",
                    test_d2h_concurrent_writes);
+    qtest_add_func("/cxl/type2/d2h_oob_status", test_d2h_oob_status);
+    qtest_add_func("/cxl/type2/bidirectional_reads", test_bidirectional_reads);
+    qtest_add_func("/cxl/type2/d2h_concurrent_many", test_d2h_concurrent_many);
+    qtest_add_func("/cxl/type2/shared_iothread_roundtrip",
+                   test_shared_iothread_roundtrip);
     return g_test_run();
 }

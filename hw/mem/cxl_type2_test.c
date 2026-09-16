@@ -372,6 +372,23 @@ static void cxl_accel_test_get_verify_first8(Object *obj, Visitor *v,
     visit_type_uint64(v, name, &test->verify_first8, errp);
 }
 
+/*
+ * QOM property getter (called by `qom-get`): whether the device currently has
+ * a live peer connection. Lets a qtest that plays the peer itself (over a raw
+ * socket) wait until the device-role client's connect() has landed before
+ * issuing requests, and observe the teardown/reconnect that a dropped or
+ * malformed frame triggers.
+ */
+static void cxl_accel_test_get_peer_connected(Object *obj, Visitor *v,
+                                              const char *name, void *opaque,
+                                              Error **errp)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(obj);
+    bool val = ct2d->peer_connected;
+
+    visit_type_bool(v, name, &val, errp);
+}
+
 static void cxl_accel_test_instance_init(Object *obj)
 {
     object_property_add(obj, "x-cxl-accel-len", "uint32", NULL,
@@ -396,6 +413,8 @@ static void cxl_accel_test_instance_init(Object *obj)
                         cxl_accel_test_set_verify, NULL, NULL);
     object_property_add(obj, "x-cxl-accel-verify-first8", "uint64",
                         cxl_accel_test_get_verify_first8, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-peer-connected", "bool",
+                        cxl_accel_test_get_peer_connected, NULL, NULL, NULL);
 }
 
 static const TypeInfo cxl_accel_test_info = {
