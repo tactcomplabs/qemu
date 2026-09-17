@@ -548,6 +548,7 @@ static void test_d2h_mmio_roundtrip(void)
     g_autofree char *dev_cmd =
         g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
     const uint64_t wval = 0x1122334455667788ULL;
+    const uint64_t offset = 0;
     QTestState *host, *dev;
     uint64_t base;
 
@@ -555,19 +556,19 @@ static void test_d2h_mmio_roundtrip(void)
     dev = qtest_init(dev_cmd);
     wait_peer_connected(dev);
 
-    /* Map the device's CFMW window onto its backend so DPA translation works */
+    /* Map the device's CFMW onto its backend so DPA translation works */
     base = discover_cfmw_base(dev);
     qom_set_uint(dev, "x-cxl-accel-commit-decoder", base);
 
     /* Host seeds offset 0; a forwarded read of the CFMW returns that pattern */
-    qom_set_uint(host, "x-cxl-accel-len", 8);
-    qom_set_uint(host, "x-cxl-accel-seed", 0);
-    g_assert_cmphex(qtest_readq(dev, base), ==, expected_first8(0));
+    qom_set_uint(host, "x-cxl-accel-len", sizeof(wval));
+    qom_set_uint(host, "x-cxl-accel-seed", offset);
+    g_assert_cmphex(qtest_readq(dev, base), ==, expected_first8(offset));
 
     /* A forwarded write lands in the host's backend; verify it there. */
     qtest_writeq(dev, base, wval);
-    qom_set_uint(host, "x-cxl-accel-len", 8);
-    qom_set_uint(host, "x-cxl-accel-verify", 0);
+    qom_set_uint(host, "x-cxl-accel-len", sizeof(wval));
+    qom_set_uint(host, "x-cxl-accel-verify", offset);
     g_assert_cmphex(qom_get_uint(host, "x-cxl-accel-verify-first8"), ==, wval);
 
     qtest_quit(dev);
