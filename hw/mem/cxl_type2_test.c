@@ -69,6 +69,8 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
         return;
     }
 
+    cxl_accel_exchange_mem_sizes(ct2d);
+
     if (!cxl_accel_tag_alloc(ct2d, OP_READ, offset, len, &tag)) {
         error_setg(errp, "cxl-accel-test: cannot send read, "
                          "no free tags available");
@@ -114,6 +116,8 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
         error_setg(errp, "cxl-accel-test: write exceeds max supported payload");
         return;
     }
+
+    cxl_accel_exchange_mem_sizes(ct2d);
 
     if (!cxl_accel_tag_alloc(ct2d, OP_WRITE, offset, len, &tag)) {
         error_setg(errp, "cxl-accel-test: cannot send write, "
@@ -273,7 +277,8 @@ static void cxl_accel_test_get_completion_status(Object *obj, Visitor *v,
      * The transport IOThread resolves entries concurrently with this getter,
      * so state and status have to be sampled together under req_lock.
      */
-    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock) {
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+    {
         if (req->state == CXL_ACCEL_REQ_COMPLETE) {
             val = req->completion_status;
         }
@@ -298,7 +303,8 @@ static void cxl_accel_test_get_completion_first8(Object *obj, Visitor *v,
     CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
     uint64_t val = 0;
 
-    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock) {
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+    {
         if (req->state == CXL_ACCEL_REQ_COMPLETE) {
             val = req->completion_data;
         }
