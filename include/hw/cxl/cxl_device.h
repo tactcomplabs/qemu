@@ -421,10 +421,12 @@ struct CXLType3Class {
  *
  * Whether `payload_len` bytes of are actually attached to this frame
  * depends on the opcode:
- * OP_READ         — never attached (payload_len is the requested read size)
- * OP_WRITE        — always attached (payload_len bytes to be written)
- * OP_COMPLETION   — attached iff payload_len > 0 (a successful read's result
- * data; a write-ack or a failed op will have payload_len == 0)
+ * OP_READ       — never attached (payload_len is the requested read size)
+ * OP_WRITE      — always attached (payload_len bytes to be written)
+ * OP_COMPLETION — attached iff payload_len > 0 (a successful read's result
+ * OP_SPECIAL    - special request sent by device to find peer's memory size
+ *
+ * A write completion or a failed op will have payload_len == 0
  */
 typedef struct cxl_accel_msg_hdr {
     uint8_t opcode;       /* OP_READ / OP_WRITE / OP_COMPLETION         */
