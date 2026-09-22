@@ -230,7 +230,7 @@ static MemTxResult cxl_read_cfmws(void *opaque, hwaddr addr, uint64_t *data,
         return MEMTX_ERROR;
     }
 
-    return cxl_type3_read(d, addr + fw->base, data, size, attrs);
+    return CXL_TYPE3_GET_CLASS(d)->read(d, addr + fw->base, data, size, attrs);
 }
 
 static MemTxResult cxl_write_cfmws(void *opaque, hwaddr addr,
@@ -246,7 +246,7 @@ static MemTxResult cxl_write_cfmws(void *opaque, hwaddr addr,
         return MEMTX_OK;
     }
 
-    return cxl_type3_write(d, addr + fw->base, data, size, attrs);
+    return CXL_TYPE3_GET_CLASS(d)->write(d, addr + fw->base, data, size, attrs);
 }
 
 const MemoryRegionOps cfmws_ops = {

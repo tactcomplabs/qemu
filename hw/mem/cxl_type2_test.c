@@ -84,9 +84,8 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
         .payload_len = len,
     };
 
-    memcpy(ct2d->tx_scratch, &req, sizeof(req));
     trace_cxl_accel_read_request_sent(req.tag, offset, len);
-    cxl_accel_queue_tx(ct2d, 0);
+    cxl_accel_queue_tx(ct2d, &req, NULL, 0);
 }
 
 /*
@@ -101,6 +100,7 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
     CXLAccelTestDev *test = CXL_ACCEL_TEST(ct2d);
     uint8_t tag;
     struct cxl_accel_msg_hdr hdr;
+    g_autofree uint8_t *payload = NULL;
     uint8_t fill;
     uint64_t first8;
 
@@ -137,12 +137,12 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
      */
     fill = SEED_BYTE ^ offset;
 
-    memcpy(ct2d->tx_scratch, &hdr, sizeof(hdr));
-    memset(ct2d->tx_scratch + sizeof(hdr), fill, len);
+    payload = g_malloc(len);
+    memset(payload, fill, len);
 
     memset(&first8, fill, sizeof(first8));
     trace_cxl_accel_write_request_sent(hdr.tag, offset, len, first8);
-    cxl_accel_queue_tx(ct2d, len);
+    cxl_accel_queue_tx(ct2d, &hdr, payload, len);
 }
 
 /*
@@ -268,8 +268,15 @@ static void cxl_accel_test_get_completion_status(Object *obj, Visitor *v,
     CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
 
     uint8_t val = CXL_ACCEL_TEST_STATUS_PENDING;
-    if (req->state == CXL_ACCEL_REQ_COMPLETE) {
-        val = req->completion_status;
+
+    /*
+     * The transport IOThread resolves entries concurrently with this getter,
+     * so state and status have to be sampled together under req_lock.
+     */
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock) {
+        if (req->state == CXL_ACCEL_REQ_COMPLETE) {
+            val = req->completion_status;
+        }
     }
 
     visit_type_uint8(v, name, &val, errp);
@@ -291,8 +298,10 @@ static void cxl_accel_test_get_completion_first8(Object *obj, Visitor *v,
     CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
     uint64_t val = 0;
 
-    if (req->state == CXL_ACCEL_REQ_COMPLETE) {
-        val = req->completion_first8;
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock) {
+        if (req->state == CXL_ACCEL_REQ_COMPLETE) {
+            val = req->completion_data;
+        }
     }
 
     visit_type_uint64(v, name, &val, errp);
@@ -363,6 +372,55 @@ static void cxl_accel_test_get_verify_first8(Object *obj, Visitor *v,
     visit_type_uint64(v, name, &test->verify_first8, errp);
 }
 
+/*
+ * QOM property setter (called by `qom-set`): program and commit HDM decoder 0
+ * to map [base, base + mem_size) onto this device's backend with no interleave
+ * (IW=0, IG=0), so cxl_type3_dpa() resolves a CFMW host address to
+ * host_addr - base. This stands in for the decoder programming a guest kernel
+ * would normally do, letting a qtest drive qtest_readq/writeq against the CFMW
+ * and reach the real MMIO-forwarding path (cxl_accel_mmio_access) with no
+ * guest. `base` must be the CFMW HPA the window is mapped at.
+ */
+static void cxl_accel_test_set_commit_decoder(Object *obj, Visitor *v,
+                                              const char *name, void *opaque,
+                                              Error **errp)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(obj);
+    CXLType3Dev *ct3d = &ct2d->parent_obj;
+    uint32_t *cache_mem = ct3d->cxl_cstate.crb.cache_mem_registers;
+    uint64_t size = ct3d->cxl_dstate.mem_size;
+    uint64_t base;
+
+    if (!visit_type_uint64(v, name, &base, errp)) {
+        return;
+    }
+
+    cache_mem[R_CXL_HDM_DECODER0_BASE_LO] = (uint32_t)base;
+    cache_mem[R_CXL_HDM_DECODER0_BASE_HI] = (uint32_t)(base >> 32);
+    cache_mem[R_CXL_HDM_DECODER0_SIZE_LO] = (uint32_t)size;
+    cache_mem[R_CXL_HDM_DECODER0_SIZE_HI] = (uint32_t)(size >> 32);
+    cache_mem[R_CXL_HDM_DECODER0_CTRL] = 0; /* IW=0, IG=0, uncommitted */
+
+    hdm_decoder_commit(ct3d, 0);
+}
+
+/*
+ * QOM property getter (called by `qom-get`): whether the device currently has
+ * a live peer connection. Lets a qtest that plays the peer itself (over a raw
+ * socket) wait until the device-role client's connect() has landed before
+ * issuing requests, and observe the teardown/reconnect that a dropped or
+ * malformed frame triggers.
+ */
+static void cxl_accel_test_get_peer_connected(Object *obj, Visitor *v,
+                                              const char *name, void *opaque,
+                                              Error **errp)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(obj);
+    bool val = ct2d->peer_connected;
+
+    visit_type_bool(v, name, &val, errp);
+}
+
 static void cxl_accel_test_instance_init(Object *obj)
 {
     object_property_add(obj, "x-cxl-accel-len", "uint32", NULL,
@@ -387,6 +445,10 @@ static void cxl_accel_test_instance_init(Object *obj)
                         cxl_accel_test_set_verify, NULL, NULL);
     object_property_add(obj, "x-cxl-accel-verify-first8", "uint64",
                         cxl_accel_test_get_verify_first8, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-peer-connected", "bool",
+                        cxl_accel_test_get_peer_connected, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-commit-decoder", "uint64", NULL,
+                        cxl_accel_test_set_commit_decoder, NULL, NULL);
 }
 
 static const TypeInfo cxl_accel_test_info = {

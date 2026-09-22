@@ -33,7 +33,8 @@ qtests_pci = \
 
 qtests_cxl = \
   (config_all_devices.has_key('CONFIG_CXL') ? ['cxl-test'] : []) +           \
-  (config_all_devices.has_key('CONFIG_CXL_ACCEL_DEVICE_TEST') ? ['cxl-type2-read-write-test'] : [])
+  (config_all_devices.has_key('CONFIG_CXL_ACCEL_DEVICE_TEST') ? ['cxl-type2-read-write-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_CXL_ACCEL_DEVICE_TEST') ? ['cxl-type2-transport-test'] : [])
 
 # FIXME: Get rid of get_option('default_devices') here and check
 #        for the availability of the default NICs in the tests

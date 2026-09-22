@@ -765,8 +765,9 @@ int cxl_type3_hpa_to_as_and_dpa(CXLType3Dev *ct3d, hwaddr host_addr,
     return 0;
 }
 
-MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
-                           unsigned size, MemTxAttrs attrs)
+static MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr,
+                                  uint64_t *data, unsigned size,
+                                  MemTxAttrs attrs)
 {
     uint64_t dpa_offset = 0;
     AddressSpace *as = NULL;
@@ -781,8 +782,9 @@ MemTxResult cxl_type3_read(PCIDevice *d, hwaddr host_addr, uint64_t *data,
     return address_space_read(as, dpa_offset, attrs, data, size);
 }
 
-MemTxResult cxl_type3_write(PCIDevice *d, hwaddr host_addr, uint64_t data,
-                            unsigned size, MemTxAttrs attrs)
+static MemTxResult cxl_type3_write(PCIDevice *d, hwaddr host_addr,
+                                   uint64_t data, unsigned size,
+                                   MemTxAttrs attrs)
 {
     uint64_t dpa_offset = 0;
     AddressSpace *as = NULL;
@@ -1497,6 +1499,8 @@ void ct3_class_init(ObjectClass *oc, void *data)
     cvc->get_lsa = get_lsa;
     cvc->set_lsa = set_lsa;
     cvc->set_cacheline = set_cacheline;
+    cvc->read = cxl_type3_read;
+    cvc->write = cxl_type3_write;
 }
 
 static const TypeInfo ct3d_info = {

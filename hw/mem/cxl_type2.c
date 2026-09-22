@@ -11,10 +11,13 @@
 #include "sysemu/hostmem.h"
 #include "trace.h"
 #include "qapi/error.h"
-#include "qemu/module.h"
 #include "qemu/error-report.h"
+#include "qemu/module.h"
+#include "qemu/main-loop.h"
 #include "qemu/sockets.h"
 #include "qemu/timer.h"
+#include "block/aio-wait.h"
+#include "sysemu/iothread.h"
 
 #define DWORD_BYTE 4
 
@@ -186,6 +189,13 @@ static Property cxl_accel_props[] = {
 
     DEFINE_PROP_STRING("socket-role", CXLAccelDev, socket_role_str),
 
+    /*
+     * Optional. The transport needs an event loop separate from the main
+     * loop; realize() creates a private one when this is not set.
+     */
+    DEFINE_PROP_LINK("iothread", CXLAccelDev, iothread, TYPE_IOTHREAD,
+                     IOThread *),
+
     DEFINE_PROP_END_OF_LIST(),
 };
 
@@ -242,24 +252,26 @@ static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp);
 static void cxl_accel_reconnect_timer_cb(void *opaque);
 
 /*
- * Frame to be transmitted over sockets. data contains both the serialized
- * cxl_accel_msg_hdr struct and the payload bytes (if applicable). len
- * is the total length of data. For a given header hdr, we set
- * len = sizeof(struct cxl_accel_msg_hdr) + hdr.payload_len. Every frame
+ * Frame to be transmitted over sockets. `data` contains both the serialized
+ * cxl_accel_msg_hdr struct and the payload bytes (if applicable). `len`
+ * is the total length of data. For a given header `hdr`, we set
+ * `len = sizeof(struct cxl_accel_msg_hdr) + hdr.payload_len`. Every frame
  * will be heap-allocated and pushed to the `tx_queue`. The frames will
  * be sent and the transaction queue emptied when the socket is writable (see
  * write_cb() for details). Make this dynamically sized to avoid unnecessarily
  * filling the queue with data[CXL_ACCEL_SOCKET_MAX_PAYLOAD] objects
  */
-typedef struct CXLAccelTxFrame {
+struct CXLAccelTxFrame {
     size_t len;
     uint8_t data[];
-} CXLAccelTxFrame;
+};
 
 /*
  * Drop all queued frames and reset the in-progress send offset.
  * g_queue_clear_full() would do this in one call, but it isn't available
  * until glib 2.60 and QEMU's minimum is 2.56.
+ *
+ * Caller must hold tx_lock.
  */
 static void cxl_accel_clear_tx_queue(CXLAccelDev *ct2d)
 {
@@ -268,29 +280,57 @@ static void cxl_accel_clear_tx_queue(CXLAccelDev *ct2d)
     while ((frame = g_queue_pop_head(&ct2d->tx_queue))) {
         g_free(frame);
     }
+}
+
+/*
+ * Drop the frame currently being transmitted, if any. Only the transport
+ * IOThread owns tx_inflight, so this must not be called from anywhere else.
+ */
+static void cxl_accel_drop_inflight(CXLAccelDev *ct2d)
+{
+    g_clear_pointer(&ct2d->tx_inflight, g_free);
     ct2d->tx_pos = 0;
 }
 
 /*
- * @brief Set up fd handlers after socket is successfully opened
- * This registers each fd with the same AIOContext owned by the QEMU main loop
- * NOTE: Do the callbacks fire in separate AIOThreads?
- * If not, the main thread is blocked in aio_poll() until the callback finishes
+ * Set up fd handlers according to whether anything is queued to send
+ *
+ * The handlers belong to the transport IOThread's AioContext, never the main
+ * loop's. A vCPU thread blocked on a peer round trip must not be the thread
+ * responsible for servicing that peer's traffic, or the two deadlock.
+ *
+ * Rearming is deliberately confined to the IOThread. aio_set_fd_handler() is
+ * safe to call cross-thread, but it is last-writer-wins, and this function
+ * reads tx_queue to decide which handlers to install; letting two threads
+ * race here would install handlers that disagree with the queue's state.
  */
 static void cxl_accel_rearm_socket(CXLAccelDev *ct2d)
 {
+    bool tx_pending;
+
     if (ct2d->sockfd < 0) {
         return;
     }
 
     if (ct2d->connect_pending) {
-        qemu_set_fd_handler(ct2d->sockfd, NULL, cxl_accel_write_cb, ct2d);
-    } else if (!g_queue_is_empty(&ct2d->tx_queue)) {
-        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, cxl_accel_write_cb,
-                            ct2d); /* enable both reading and writing */
+        aio_set_fd_handler(ct2d->ctx, ct2d->sockfd, NULL, cxl_accel_write_cb,
+                           NULL, NULL, ct2d);
+        return;
+    }
+
+    WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
+    {
+        tx_pending = !g_queue_is_empty(&ct2d->tx_queue);
+    }
+
+    if (tx_pending) {
+        /* enable both reading and writing */
+        aio_set_fd_handler(ct2d->ctx, ct2d->sockfd, cxl_accel_read_cb,
+                           cxl_accel_write_cb, NULL, NULL, ct2d);
     } else {
-        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL,
-                            ct2d); /* no transmission, only reading */
+        /* no transmission, only reading */
+        aio_set_fd_handler(ct2d->ctx, ct2d->sockfd, cxl_accel_read_cb, NULL,
+                           NULL, NULL, ct2d);
     }
 }
 
@@ -307,30 +347,43 @@ static void cxl_accel_rearm_socket(CXLAccelDev *ct2d)
  * thereby fooling the original into thinking their request was successful. The
  * only mechanism for freeing tags is cxl_accel_tag_free(), which should be
  * invoked after the caller is finished processing the completed response.
+ *
+ * Each invalidated entry is also signalled, since a vCPU thread may be stuck
+ * in cxl_accel_mmio_access() waiting on it. Without the wakeup, a dropped link
+ * hangs that thread forever. The `state` change and the event_set have to
+ * happen in the same req_lock critical section as each other, or a concurrent
+ * qemu_event_reset() in cxl_accel_tag_alloc() could clobber the wakeup.
  */
 static void cxl_accel_invalidate_pending_reqs(CXLAccelDev *ct2d)
 {
     CXLAccelOutstandingReq *req;
+
+    QEMU_LOCK_GUARD(&ct2d->req_lock);
     for (int i = 1; i < CXL_ACCEL_TAG_COUNT; i++) {
         req = &ct2d->outstanding[i];
         if (req->state == CXL_ACCEL_REQ_PENDING) {
             req->state = CXL_ACCEL_REQ_COMPLETE;
             req->completion_status = STATUS_ERR_CONN;
+            qemu_event_set(&req->complete);
         }
     }
 }
 
 /*
- * @brief Close socket resources after error, peer closure, or teardown
- * @param should_reconnect: whether to schedule a device-side reconnect attempt
+ * Close socket resources after error, peer closure, or teardown
+ *
+ * Discern whether to schedule a device-side reconnect attempt
  * after tearing down state. Must be false when called from teardown paths
  * (cxl_accel_cleanup_socket_state), since re-arming a timer on an object
  * that's being destroyed would be a use-after-free risk.
+ *
+ * Runs on the transport IOThread, which owns sockfd and the fd handlers.
  */
 static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
 {
     if (ct2d->sockfd >= 0) {
-        qemu_set_fd_handler(ct2d->sockfd, NULL, NULL, NULL);
+        aio_set_fd_handler(ct2d->ctx, ct2d->sockfd, NULL, NULL, NULL, NULL,
+                           NULL);
         close(ct2d->sockfd);
         ct2d->sockfd = -1;
     }
@@ -339,12 +392,26 @@ static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
     ct2d->connect_pending = false;
     ct2d->rx_len = 0;
 
-    /* Destroy both queued and pending transactions */
-    cxl_accel_clear_tx_queue(ct2d);
+    /*
+     * Destroy both queued and pending transactions. Requests are invalidated
+     * before the queue is cleared so that the two locks are taken in the
+     * req_lock->tx_lock lock order used everywhere else
+     */
     cxl_accel_invalidate_pending_reqs(ct2d);
+    WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
+    {
+        cxl_accel_clear_tx_queue(ct2d);
+    }
+    cxl_accel_drop_inflight(ct2d);
 
-    if (should_reconnect && ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
-        cxl_accel_arm_reconnect_timer(ct2d);
+    if (should_reconnect) {
+        WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+        {
+            ct2d->curr_conn_id++;
+        }
+        if (ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
+            cxl_accel_arm_reconnect_timer(ct2d);
+        }
     }
 }
 
@@ -424,12 +491,6 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
     }
 
     /*
-     * TODO: For CXL Type 3 devices, this function takes in the host address
-     * H2D address translation is done by cxl_type3_dpa()
-     * For now, assume an identity mapping for address translation
-     */
-
-    /*
      * Check that transaction is nontrivial and not OOB
      * NOTE: dpa_offset + len < dpa_offset checks if the LHS overflows uint64_t
      * Do not consolidate the first two statements into len <= 0
@@ -497,6 +558,11 @@ bool cxl_accel_write_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
 /*
  * Executes the operation present in *hdr
  * Generates completion packet and adds to tx_queue, if necessary
+ *
+ * Runs on the transport IOThread. Servicing a peer request here never blocks
+ * and never re-enters the forwarding path: cxl_accel_dpa_to_as() resolves to
+ * this device's own memory backends, not to the machine's CXL window, so the
+ * two guests cannot form a cycle through each other.
  */
 static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
                                    const struct cxl_accel_msg_hdr *hdr,
@@ -509,13 +575,15 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         .status = STATUS_OK,
         .payload_len = 0,
     };
+    g_autofree uint8_t *rsp_payload = NULL;
 
     switch (hdr->opcode) {
     case OP_READ:
         trace_cxl_accel_frame_read(hdr->tag, hdr->offset, hdr->payload_len);
         rsp.payload_len = hdr->payload_len;
+        rsp_payload = g_malloc(hdr->payload_len);
         if (!cxl_accel_read_mem(ct2d, hdr->offset, hdr->payload_len,
-                                ct2d->tx_scratch + sizeof(rsp))) {
+                                rsp_payload)) {
             rsp.status = STATUS_ERR_IO;
             rsp.payload_len = 0;
         }
@@ -532,34 +600,38 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
     case OP_COMPLETION: {
         CXLAccelOutstandingReq *req = &ct2d->outstanding[hdr->tag];
 
-        /* Check that we recognize the returned tag */
+        QEMU_LOCK_GUARD(&ct2d->req_lock);
+
+        /*
+         * Check that we recognize the returned tag. Use warn_report_once to
+         * prevent a misbehaving peer from flooding the logs
+         */
         if (hdr->tag == CXL_ACCEL_TAG_INVALID ||
             req->state != CXL_ACCEL_REQ_PENDING) {
-            warn_report("cxl-accel: unexpected completion for tag %u",
-                        hdr->tag);
+            warn_report_once("cxl-accel: unexpected completion for tag %u",
+                             hdr->tag);
             return true; /* keep connection alive, even with bad response */
         }
 
         req->completion_status = hdr->status;
-        req->completion_first8 = 0;
+        req->completion_data = 0;
 
         if (req->opcode == OP_READ) {
             /*
-             * Write into the host's memory at the same offset, and stash the
-             * first eight bytes (or fewer, if len < 8) for test purposes.
+             * Hand the payload back to whoever is waiting on this tag rather
+             * than storing it locally. For a forwarded guest read, the result
+             * is the value of the load. A guest MMIO access is at most 8 bytes,
+             * so a uint64_t completion_data can hold the entire result.
              */
-            memcpy(&req->completion_first8, payload,
-                   MIN(req->len, sizeof(req->completion_first8)));
+            if (hdr->status == STATUS_OK) {
+                memcpy(&req->completion_data, payload,
+                       MIN(req->len, sizeof(req->completion_data)));
+            }
             trace_cxl_accel_read_completion_ack(hdr->tag, hdr->offset,
                                                 hdr->payload_len);
             trace_cxl_accel_read_completion_data(
-                hdr->tag, hdr->offset, hdr->status, req->completion_first8);
+                hdr->tag, hdr->offset, hdr->status, req->completion_data);
 
-            if (!cxl_accel_write_mem(ct2d, req->offset, req->len, payload)) {
-                warn_report("cxl-accel: failed to store read completion at "
-                            "offset %" PRIu64,
-                            hdr->offset);
-            }
         } else {
             /* Write completions have no payload, just log an ack */
             trace_cxl_accel_frame_completion_recv(hdr->tag, hdr->offset,
@@ -567,6 +639,7 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         }
 
         req->state = CXL_ACCEL_REQ_COMPLETE;
+        qemu_event_set(&req->complete);
         return true; /* no response needed */
     }
 
@@ -574,11 +647,9 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         return false; /* unknown opcode */
     }
 
-    /* Write the completion packet to the scratchpad and add to queue */
-    memcpy(ct2d->tx_scratch, &rsp, sizeof(rsp));
     trace_cxl_accel_completion_sent(rsp.tag, rsp.offset, rsp.status,
                                     rsp.payload_len);
-    cxl_accel_queue_tx(ct2d, rsp.payload_len);
+    cxl_accel_queue_tx(ct2d, &rsp, rsp_payload, rsp.payload_len);
     return true;
 }
 
@@ -662,12 +733,12 @@ static void cxl_accel_read_cb(void *opaque)
 
             /*
              * Execute the operation and, if a completion is owed, push it
-             * onto tx_queue. cxl_accel_handle_frame() stages into
-             * tx_scratch and cxl_accel_queue_tx() copies straight off of
-             * it, so multiple frames handled in this same loop (or one
-             * still being consumed by write_cb()) can't clobber each
-             * other. This removes the need to stall frame processing if
-             * a send is already in flight.
+             * onto tx_queue. Each frame is written into a buffer private to
+             * cxl_accel_handle_frame() and copied onto its own queue entry.
+             * This prevents multiple frames from the same loop (or one still
+             * being consumed by write_cb()) from clobbering each other. This
+             * removes the need to stall frame processing if a send is
+             * already in flight.
              */
             if (!cxl_accel_handle_frame(ct2d, &hdr,
                                         ct2d->rx_buf + sizeof(hdr))) {
@@ -711,23 +782,39 @@ static void cxl_accel_write_cb(void *opaque)
         ct2d->peer_connected = true;
         trace_cxl_accel_peer_connected(ct2d->socket_path,
                                        ct2d->socket_role_str);
-        qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
+        cxl_accel_rearm_socket(ct2d);
         return;
     }
 
     /*
-     * Drain the queue: send whatever is at the head, popping and moving on
-     * to the next frame as each one completes. Continues across multiple
-     * frames in one call so a burst of small queued frames doesn't each
-     * wait for a separate writable event.
+     * Drain the queue: send whatever is in flight, moving on to the next
+     * frame as each one completes. Continues across multiple frames in one
+     * call so a burst of small queued frames doesn't each wait for a
+     * separate writable event.
      */
     while (true) {
-        CXLAccelTxFrame *head = g_queue_peek_head(&ct2d->tx_queue);
+        CXLAccelTxFrame *head = ct2d->tx_inflight;
 
-        /* Queue is empty, nothing to send */
         if (!head) {
-            qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
-            return;
+            WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
+            {
+                head = g_queue_pop_head(&ct2d->tx_queue);
+            }
+
+            /* Queue is empty, nothing to send */
+            if (!head) {
+                aio_set_fd_handler(ct2d->ctx, ct2d->sockfd, cxl_accel_read_cb,
+                                   NULL, NULL, NULL, ct2d);
+                return;
+            }
+
+            /*
+             * Take ownership before the first send(). Holding the frame out
+             * of the queue keeps a concurrent cxl_accel_clear_tx_queue()
+             * from freeing it while send() is partway through it.
+             */
+            ct2d->tx_inflight = head;
+            ct2d->tx_pos = 0;
         }
 
         /* Write data until send() succeeds or errors out  */
@@ -764,32 +851,67 @@ static void cxl_accel_write_cb(void *opaque)
             return;
         }
 
-        g_free(g_queue_pop_head(&ct2d->tx_queue));
-        ct2d->tx_pos = 0;
+        cxl_accel_drop_inflight(ct2d);
     }
 }
 
-/*
- * Add frame to the transmit queue. `len` is the number of payload bytes
- * already written into tx_scratch following the header. This is used to
- * fill in the frame's data field. Note that len does NOT include the size of
- * the cxl_accel_msg_hdr struct
- */
-void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t len)
+/* Kicks the IOThread to drain tx_queue after a cross-thread push */
+static void cxl_accel_tx_bh_cb(void *opaque)
 {
-    assert(len <= CXL_ACCEL_SOCKET_MAX_PAYLOAD); /* no buffer overflow */
-    assert(ct2d->sockfd >= 0);                   /* socket exists */
+    CXLAccelDev *ct2d = opaque;
 
-    size_t frame_len = sizeof(struct cxl_accel_msg_hdr) + len;
-    CXLAccelTxFrame *frame;
-
-    frame = g_malloc(sizeof(*frame) + frame_len);
-    frame->len = frame_len;
-    memcpy(frame->data, ct2d->tx_scratch, frame_len);
-    g_queue_push_tail(&ct2d->tx_queue, frame);
+    if (ct2d->sockfd < 0) {
+        /*
+         * Nothing can be sent, and nothing will retry these. Waiters are
+         * already resolved with STATUS_ERR_CONN by the path that dropped the
+         * link, so just release the memory.
+         */
+        cxl_accel_invalidate_pending_reqs(ct2d);
+        WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
+        {
+            cxl_accel_clear_tx_queue(ct2d);
+        }
+        return;
+    }
 
     cxl_accel_rearm_socket(ct2d);
     cxl_accel_write_cb(ct2d);
+}
+
+/*
+ * Serialize `hdr` plus `len` bytes of `payload` into a frame and hand it to
+ * the transport IOThread for transmission. `len` does NOT include the size of
+ * the cxl_accel_msg_hdr struct, and `payload` may be NULL when len is 0.
+ *
+ * Callable from any thread: the IOThread when it owes the peer a completion,
+ * a vCPU thread whose guest touches the CXL window, or the main thread when
+ * the cxl-accel-test subclass injects a request. Everything past the queue
+ * push is left to the IOThread — the caller never touches sockfd, never
+ * rearms fd handlers, and never calls send() itself, since two threads
+ * writing the same stream would interleave partial frames
+ */
+void cxl_accel_queue_tx(CXLAccelDev *ct2d, const struct cxl_accel_msg_hdr *hdr,
+                        const void *payload, uint32_t len)
+{
+    size_t frame_len = sizeof(*hdr) + len;
+    CXLAccelTxFrame *frame;
+
+    assert(len <= CXL_ACCEL_SOCKET_MAX_PAYLOAD); /* no buffer overflow */
+    assert(payload || len == 0);
+
+    frame = g_malloc(sizeof(*frame) + frame_len);
+    frame->len = frame_len;
+    memcpy(frame->data, hdr, sizeof(*hdr));
+    if (len) {
+        memcpy(frame->data + sizeof(*hdr), payload, len);
+    }
+
+    WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
+    {
+        g_queue_push_tail(&ct2d->tx_queue, frame);
+    }
+
+    qemu_bh_schedule(ct2d->tx_bh);
 }
 
 /*
@@ -801,19 +923,36 @@ void cxl_accel_queue_tx(CXLAccelDev *ct2d, uint32_t len)
 bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
                          uint32_t len, uint8_t *tag_out)
 {
-    /* TODO: Lock guard here eventually */
+    QEMU_LOCK_GUARD(&ct2d->req_lock);
+
     for (int i = 0; i < CXL_ACCEL_TAG_COUNT; i++) {
         uint8_t tag = ct2d->next_tag_hint++;
-        if (tag == CXL_ACCEL_TAG_INVALID ||
-            ct2d->outstanding[tag].state != CXL_ACCEL_REQ_FREE) {
+        CXLAccelOutstandingReq *req = &ct2d->outstanding[tag];
+
+        if (tag == CXL_ACCEL_TAG_INVALID || req->state != CXL_ACCEL_REQ_FREE) {
             continue;
         }
-        ct2d->outstanding[tag] = (CXLAccelOutstandingReq){
-            .state = CXL_ACCEL_REQ_PENDING,
-            .opcode = opcode,
-            .offset = offset,
-            .len = len,
-        };
+
+        req->state = CXL_ACCEL_REQ_PENDING;
+        req->opcode = opcode;
+        req->offset = offset;
+        req->len = len;
+        req->completion_status = STATUS_OK;
+        req->completion_data = 0;
+        req->deadline_ms =
+            qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + CXL_ACCEL_REQ_TIMEOUT_MS;
+        req->conn_id = ct2d->curr_conn_id;
+        req->has_waiter = true;
+
+        /*
+         * Arm the entry's event while still holding req_lock and before the
+         * request is visible to the peer. qemu_event_reset() is an atomic OR
+         * that would clobber a concurrent qemu_event_set(), so doing this
+         * outside the critical section that publishes PENDING could destroy
+         * a wakeup and park a vCPU forever.
+         */
+        qemu_event_reset(&req->complete);
+
         *tag_out = tag;
         return true;
     }
@@ -825,16 +964,243 @@ bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
 void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag)
 {
     if (tag != CXL_ACCEL_TAG_INVALID) {
+        QEMU_LOCK_GUARD(&ct2d->req_lock);
         ct2d->outstanding[tag].state = CXL_ACCEL_REQ_FREE;
     }
 }
 
+/*
+ * Forward one guest CXL.mem access to the peer process and wait for its
+ * answer. The HDM-decoded window has no local backing store, so a guest
+ * load/store here becomes a synchronous round trip to the memory of the QEMU
+ * instance on the other end of the socket.
+ *
+ * Called from whichever thread dispatched the access. This can be a vCPU under
+ * KVM or the main thread for a monitor/qtest access. Blocking it is safe
+ * because the peer's traffic is serviced by the transport IOThread, never by
+ * the thread stalled here. If this guest is waiting on the peer while the
+ * peer's guest is concurrently waiting on us, both sides' IOThreads keep
+ * answering and the cycle resolves. That is also why hw/remote/proxy.c's much
+ * simpler send-then-recv-on-the-calling-thread transport cannot be reused here;
+ * it is strictly master/slave and would deadlock on a symmetric peer link.
+ */
+static MemTxResult cxl_accel_mmio_access(PCIDevice *d, hwaddr host_addr,
+                                         uint64_t *data, unsigned size,
+                                         uint8_t opcode)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(d);
+    CXLType3Dev *ct3d = &ct2d->parent_obj;
+    CXLAccelOutstandingReq *req;
+    struct cxl_accel_msg_hdr req_hdr;
+    uint64_t dpa_offset = 0, result;
+    uint8_t status, tag;
+
+    /* H2D translation; the peer resolves the DPA against its own memory */
+    if (!cxl_type3_dpa(ct3d, host_addr, &dpa_offset)) {
+        return MEMTX_ERROR;
+    }
+
+    /* Overflow-safe bounds check across the whole [dpa, dpa + size) range */
+    if (size == 0 || dpa_offset + size < dpa_offset ||
+        dpa_offset + size > ct3d->cxl_dstate.mem_size) {
+        return MEMTX_ERROR;
+    }
+
+    if (!ct2d->peer_connected || ct2d->sockfd < 0) {
+        return MEMTX_ERROR;
+    }
+
+    /*
+     * Nothing serializes MMIO dispatch on this window -- its MemoryRegion is
+     * owned by the machine rather than a DeviceState, so the reentrancy guard
+     * never engages and every vCPU can be in here at once. Tag exhaustion is
+     * therefore reachable, and the only safe answer is to fail the access:
+     * retrying here would burn a vCPU waiting on tags that only completions
+     * can release.
+     */
+    if (!cxl_accel_tag_alloc(ct2d, opcode, dpa_offset, size, &tag)) {
+        return MEMTX_ERROR;
+    }
+    req = &ct2d->outstanding[tag];
+
+    req_hdr = (struct cxl_accel_msg_hdr){
+        .opcode = opcode,
+        .tag = tag,
+        .status = STATUS_OK,
+        .offset = dpa_offset,
+        .payload_len = size,
+    };
+
+    /*
+     * Host and guest are both little-endian for this project, so the low
+     * `size` bytes of *data are the payload, matching what cxl_type3_write()
+     * passes to address_space_write().
+     */
+    cxl_accel_queue_tx(ct2d, &req_hdr, opcode == OP_WRITE ? data : NULL,
+                       opcode == OP_WRITE ? size : 0);
+
+    /*
+     * prepare_mmio_access() takes the BQL unconditionally on the way in
+     * (softmmu/physmem.c), so it is held here even under KVM, whose MMIO exit
+     * path itself runs without it. Holding it across an unbounded wait would
+     * stall the main loop and every other BQL-taking thread, so drop it. The
+     * check keeps this correct rather than merely conventional.
+     */
+    bool had_bql = qemu_mutex_iothread_locked();
+    if (had_bql) {
+        qemu_mutex_unlock_iothread();
+    }
+
+    /*
+     * Wait until transaction is sent and completion returned. Loop while
+     * req->state is pending instead of relying solely on
+     * qemu_event_wait(). This prevents premature continuation due to a spurious
+     * futex wakeup inside qemu_event_wait().
+     */
+    qemu_mutex_lock(&ct2d->req_lock);
+    while (req->state == CXL_ACCEL_REQ_PENDING) {
+        qemu_mutex_unlock(&ct2d->req_lock);
+        qemu_event_wait(&req->complete);
+        qemu_mutex_lock(&ct2d->req_lock);
+    }
+    status = req->completion_status;
+    result = req->completion_data;
+    /* Inline cxl_accel_tag_free(), since req_lock is not recursive */
+    req->state = CXL_ACCEL_REQ_FREE;
+    req->has_waiter = false;
+    qemu_mutex_unlock(&ct2d->req_lock);
+
+    if (had_bql) {
+        qemu_mutex_lock_iothread();
+    }
+
+    if (status != STATUS_OK) {
+        return MEMTX_ERROR;
+    }
+
+    if (opcode == OP_READ) {
+        /*
+         * completion_data was zeroed before the payload was copied in, so the
+         * low `size` bytes are exactly what the peer returned.
+         */
+        *data = result;
+    }
+
+    return MEMTX_OK;
+}
+
+static MemTxResult cxl_accel_mmio_read(PCIDevice *d, hwaddr host_addr,
+                                       uint64_t *data, unsigned size,
+                                       MemTxAttrs attrs)
+{
+    return cxl_accel_mmio_access(d, host_addr, data, size, OP_READ);
+}
+
+static MemTxResult cxl_accel_mmio_write(PCIDevice *d, hwaddr host_addr,
+                                        uint64_t data, unsigned size,
+                                        MemTxAttrs attrs)
+{
+    return cxl_accel_mmio_access(d, host_addr, &data, size, OP_WRITE);
+}
+
+/*
+ * Fail any request whose peer never answered.
+ *
+ * A thread blocked in cxl_accel_mmio_access() is still inside the RCU read
+ * section that address_space_read()/write() opened around the dispatch, so it
+ * never reaches a quiescent state. An unbounded wait would therefore hang
+ * every synchronize_rcu() in the process -- device_del, memory hotplug,
+ * address_space_destroy -- and stall start_exclusive() too, since the vCPU
+ * stays marked running. A peer that is connected but wedged would take the
+ * whole VM down with it rather than just one vCPU, so waits must be bounded.
+ *
+ * Like cxl_accel_invalidate_pending_reqs(), this resolves entries without
+ * freeing their tags: the requester still has to read the result out, and it
+ * releases the tag itself once it has. Entries nobody is waiting on (requests
+ * injected by the cxl-accel-test subclass) are reclaimed wholesale by
+ * cxl_accel_transport_reset().
+ */
+static void cxl_accel_watchdog_cb(void *opaque)
+{
+    CXLAccelDev *ct2d = opaque;
+    const int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    bool reset_conn = false;
+
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+    {
+        for (int i = 1; i < CXL_ACCEL_TAG_COUNT; i++) {
+            CXLAccelOutstandingReq *req = &ct2d->outstanding[i];
+            if (req->state == CXL_ACCEL_REQ_PENDING &&
+                now >= req->deadline_ms) {
+                req->state = CXL_ACCEL_REQ_COMPLETE;
+                req->completion_status = STATUS_ERR_CONN;
+                qemu_event_set(&req->complete);
+                reset_conn |= (req->conn_id == ct2d->curr_conn_id);
+            }
+        }
+    }
+
+    /*
+     * Only reset the connection if a request associated with the current
+     * connection timed out. Given that it is possible that a timeout occurs
+     * from a request on an earlier connection, tearing down the current
+     * connection would be inappropriate.
+     */
+    if (reset_conn) {
+        trace_cxl_accel_peer_disconnected(ct2d->socket_path,
+                                          "request timed out", true);
+        cxl_accel_close_peer(ct2d, true);
+    }
+
+    timer_mod(ct2d->watchdog_timer, now + CXL_ACCEL_WATCHDOG_TICK_MS);
+}
+
+/*
+ * Bring the transport back to a quiescent state. Runs on the IOThread, which
+ * is the only thread allowed to touch rx state, the in-flight frame, and the
+ * fd handlers.
+ */
+static void cxl_accel_transport_reset_bh(void *opaque)
+{
+    CXLAccelDev *ct2d = opaque;
+
+    ct2d->rx_len = 0;
+    cxl_accel_drop_inflight(ct2d);
+    WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
+    {
+        cxl_accel_clear_tx_queue(ct2d);
+    }
+
+    /*
+     * Reclaim every tag, including ones left allocated by a timeout or a
+     * connection drop. Nothing can be waiting on them: reset resolved all
+     * pending requests before scheduling this, and the peer that could have
+     * completed them is on the far side of a link we are about to re-arm.
+     */
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+    {
+        for (int i = CXL_ACCEL_TAG_COUNT - 1; i >= 0; i--) {
+            if (!ct2d->outstanding[i].has_waiter) {
+                ct2d->outstanding[i].state = CXL_ACCEL_REQ_FREE;
+                ct2d->next_tag_hint = i;
+            }
+        }
+    }
+
+    cxl_accel_rearm_socket(ct2d);
+}
+
 static void cxl_accel_transport_reset(CXLAccelDev *ct2d)
 {
-    ct2d->rx_len = 0;
-    cxl_accel_clear_tx_queue(ct2d);
+    /*
+     * Wake anyone blocked on a request before the IOThread tears the tables
+     * down, then leave the rest to it. This can be called from a vCPU thread
+     * (a guest config write reaching bus_cold_reset(), hw/pci/pci_bridge.c),
+     * so it must be lock-based only and must not touch fd handlers, the
+     * in-flight frame, or rx state directly.
+     */
     cxl_accel_invalidate_pending_reqs(ct2d);
-    cxl_accel_rearm_socket(ct2d);
+    aio_bh_schedule_oneshot(ct2d->ctx, cxl_accel_transport_reset_bh, ct2d);
 }
 
 static void cxl_accel_reset(DeviceState *dev)
@@ -948,7 +1314,12 @@ static void cxl_accel_accept(void *opaque)
     ct2d->peer_connected = true;
     ct2d->connect_pending = false;
     trace_cxl_accel_peer_connected(ct2d->socket_path, ct2d->socket_role_str);
-    qemu_set_fd_handler(ct2d->sockfd, cxl_accel_read_cb, NULL, ct2d);
+
+    /*
+     * Rearm rather than installing a read-only handler: a producer may have
+     * queued frames while there was no peer, and those still need draining.
+     */
+    cxl_accel_rearm_socket(ct2d);
 }
 
 static bool cxl_accel_set_role(CXLAccelDev *ct2d, Error **errp)
@@ -1046,8 +1417,17 @@ static void cxl_accel_reconnect_timer_cb(void *opaque)
     }
 }
 
-static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
+/*
+ * Tear the transport down. Runs on the transport IOThread, which owns the
+ * socket, the fd handlers and the timers. Doing this from the main thread
+ * would race a callback that is already executing: removing an fd handler
+ * only marks it deleted, it does not wait for an in-flight dispatch to
+ * finish, so the socket could be closed and the device freed underneath one.
+ */
+static void cxl_accel_quiesce_bh(void *opaque)
 {
+    CXLAccelDev *ct2d = opaque;
+
     /* Teardown: never schedule a reconnect on an object being destroyed */
     trace_cxl_accel_peer_disconnected(ct2d->socket_path, "device teardown",
                                       false);
@@ -1058,8 +1438,14 @@ static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
         ct2d->reconnect_timer = NULL;
     }
 
+    if (ct2d->watchdog_timer) {
+        timer_free(ct2d->watchdog_timer);
+        ct2d->watchdog_timer = NULL;
+    }
+
     if (ct2d->listen_fd >= 0) {
-        qemu_set_fd_handler(ct2d->listen_fd, NULL, NULL, NULL);
+        aio_set_fd_handler(ct2d->ctx, ct2d->listen_fd, NULL, NULL, NULL, NULL,
+                           NULL);
         close(ct2d->listen_fd);
         ct2d->listen_fd = -1;
     }
@@ -1069,11 +1455,52 @@ static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
     }
 }
 
+static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
+{
+    /*
+     * Bounce the teardown onto the IOThread and wait for it, so that by the
+     * time this returns no transport callback can still be running. Only
+     * legal from the main thread, which is where both unrealize and realize's
+     * error paths run.
+     */
+    if (ct2d->ctx) {
+        aio_wait_bh_oneshot(ct2d->ctx, cxl_accel_quiesce_bh, ct2d);
+    }
+
+    if (ct2d->tx_bh) {
+        qemu_bh_delete(ct2d->tx_bh);
+        ct2d->tx_bh = NULL;
+    }
+
+    for (int i = 0; i < CXL_ACCEL_TAG_COUNT; i++) {
+        qemu_event_destroy(&ct2d->outstanding[i].complete);
+    }
+
+    WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
+    {
+        cxl_accel_clear_tx_queue(ct2d);
+    }
+
+    qemu_mutex_destroy(&ct2d->tx_lock);
+    qemu_mutex_destroy(&ct2d->req_lock);
+
+    if (ct2d->iothread) {
+        aio_context_unref(ct2d->ctx);
+        if (ct2d->owns_iothread) {
+            iothread_destroy(ct2d->iothread);
+        } else {
+            object_unref(OBJECT(ct2d->iothread));
+        }
+        ct2d->iothread = NULL;
+        ct2d->ctx = NULL;
+    }
+}
+
 /*
- * Device realization for cxl_accel
- * The majority of the body is copied from ct3_realize()
- * Opt for inline over a function call so that we can use the type 2
- * build_dvsecs(), which sets different capability registers than type 3
+ * Device realization for cxl_accel, where the majority of the body is copied
+ * from ct3_realize(). Opt for inlining over a function call so that we can use
+ * the type 2 build_dvsecs(), which sets different capability registers than
+ * type 3
  */
 static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 {
@@ -1160,6 +1587,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ct2d->connect_pending = false;
     ct2d->rx_len = 0;
     g_queue_init(&ct2d->tx_queue);
+    ct2d->tx_inflight = NULL;
     ct2d->tx_pos = 0;
     ct2d->reconnect_timer = NULL;
     ct2d->reconnect_attempts = 0;
@@ -1173,6 +1601,52 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ct2d->listen_fd = -1;
     memset(&ct2d->outstanding, 0, sizeof(ct2d->outstanding));
     ct2d->next_tag_hint = 1;
+    ct2d->curr_conn_id = 0;
+
+    qemu_mutex_init(&ct2d->req_lock);
+    qemu_mutex_init(&ct2d->tx_lock);
+
+    /*
+     * memset() above is not enough: qemu_event_set/reset/wait all assert on
+     * an initialized event.
+     */
+    for (int i = 0; i < CXL_ACCEL_TAG_COUNT; i++) {
+        qemu_event_init(&ct2d->outstanding[i].complete, false);
+    }
+
+    /*
+     * The transport needs an event loop of its own. A guest access to the CXL
+     * window blocks the accessing thread until the peer answers, so whichever
+     * thread services the peer's traffic must not be one that can be blocked
+     * that way -- the main loop very much can be, since a monitor or qtest
+     * access is dispatched from it.
+     *
+     * Users can supply an IOThread to pin or share it; otherwise realize
+     * creates a private one, so no existing command line has to change and
+     * there is no configuration in which the device silently deadlocks.
+     */
+    if (!ct2d->iothread) {
+        g_autofree char *iothread_id = g_strdup_printf(
+            "cxl-accel-iothread-%s", DEVICE(pdev)->id ?: "anon");
+
+        ct2d->iothread = iothread_create(iothread_id, errp);
+        if (!ct2d->iothread) {
+            cxl_accel_cleanup_socket_state(ct2d);
+            return;
+        }
+        ct2d->owns_iothread = true;
+    } else {
+        object_ref(OBJECT(ct2d->iothread));
+        ct2d->owns_iothread = false;
+    }
+    ct2d->ctx = iothread_get_aio_context(ct2d->iothread);
+    aio_context_ref(ct2d->ctx);
+
+    ct2d->tx_bh = aio_bh_new(ct2d->ctx, cxl_accel_tx_bh_cb, ct2d);
+    ct2d->watchdog_timer = aio_timer_new(ct2d->ctx, QEMU_CLOCK_REALTIME,
+                                         SCALE_MS, cxl_accel_watchdog_cb, ct2d);
+    timer_mod(ct2d->watchdog_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                                        CXL_ACCEL_WATCHDOG_TICK_MS);
 
     if (!cxl_accel_set_role(ct2d, errp)) {
         cxl_accel_cleanup_socket_state(ct2d);
@@ -1195,12 +1669,14 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
             return;
         }
 
-        qemu_set_fd_handler(ct2d->listen_fd, cxl_accel_accept, NULL, ct2d);
+        aio_set_fd_handler(ct2d->ctx, ct2d->listen_fd, cxl_accel_accept, NULL,
+                           NULL, NULL, ct2d);
 
     } else {
 
-        ct2d->reconnect_timer = timer_new_ms(
-            QEMU_CLOCK_REALTIME, cxl_accel_reconnect_timer_cb, ct2d);
+        ct2d->reconnect_timer =
+            aio_timer_new(ct2d->ctx, QEMU_CLOCK_REALTIME, SCALE_MS,
+                          cxl_accel_reconnect_timer_cb, ct2d);
 
         /*
          * The peer's host-side listener may not be up yet, even if host and
@@ -1236,8 +1712,15 @@ err_address_space_free:
 static void cxl_accel_exit(PCIDevice *pdev)
 {
     CXLAccelDev *ct2d = CXL_ACCEL(pdev);
-    ct3_exit((PCIDevice *)&ct2d->parent_obj);
+
+    /*
+     * Stop the transport before ct3_exit(), not after. ct3_exit() calls
+     * address_space_destroy() on the backends that cxl_accel_read_mem() and
+     * cxl_accel_write_mem() operate on, and the IOThread can be inside one of
+     * those servicing a peer request right up until it is quiesced.
+     */
     cxl_accel_cleanup_socket_state(ct2d);
+    ct3_exit((PCIDevice *)&ct2d->parent_obj);
 }
 
 /* Accelerator Class Initialization */
@@ -1247,6 +1730,7 @@ static void cxl_accel_class_init(ObjectClass *oc, void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
     PCIDeviceClass *pc = PCI_DEVICE_CLASS(oc);
     CXLAccelClass *cvc = CXL_ACCEL_CLASS(oc);
+    CXLType3Class *t3c = CXL_TYPE3_CLASS(oc);
 
     pc->realize = cxl_accel_realize;
     pc->exit = cxl_accel_exit;
@@ -1268,6 +1752,15 @@ static void cxl_accel_class_init(ObjectClass *oc, void *data)
     cvc->get_lsa = ct2d_get_lsa;
     cvc->set_lsa = ct2d_set_lsa;
     cvc->set_cacheline = ct2d_set_cacheline;
+
+    /*
+     * Override the Type 3 handlers so the CXL.mem window is forwarded to the
+     * peer process instead of resolving against this device's own backing
+     * store. The backing store stays, since that is what the peer reads and
+     * writes.
+     */
+    t3c->read = cxl_accel_mmio_read;
+    t3c->write = cxl_accel_mmio_write;
 }
 
 static const TypeInfo cxl_accel_dev_info = {
