@@ -449,6 +449,14 @@ static bool cxl_accel_frame_ready(const struct cxl_accel_msg_hdr *hdr,
         *frame_len = sizeof(*hdr) + hdr->payload_len;
         return true;
 
+    case OP_SPECIAL:
+        /* payload should be one uint64_t carrying peer's memory size */
+        if (hdr->payload_len != 8) {
+            return false;
+        }
+        *frame_len = sizeof(*hdr) + hdr->payload_len;
+        return true;
+
     default:
         return false; /* unrecognized opcode */
     }
@@ -616,7 +624,7 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         req->completion_status = hdr->status;
         req->completion_data = 0;
 
-        if (req->opcode == OP_READ) {
+        if (req->opcode == OP_READ || req->opcode == OP_SPECIAL) {
             /*
              * Hand the payload back to whoever is waiting on this tag rather
              * than storing it locally. For a forwarded guest read, the result
@@ -643,6 +651,12 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         return true; /* no response needed */
     }
 
+    case OP_SPECIAL:
+        rsp.payload_len = sizeof(ct2d->peer_memsize);
+        const uint64_t local_memsize = ct2d->parent_obj.cxl_dstate.mem_size;
+        rsp_payload = g_malloc(rsp.payload_len);
+        memcpy(rsp_payload, &local_memsize, rsp.payload_len);
+        break;
     default:
         return false; /* unknown opcode */
     }
@@ -1002,7 +1016,7 @@ static MemTxResult cxl_accel_mmio_access(PCIDevice *d, hwaddr host_addr,
 
     /* Overflow-safe bounds check across the whole [dpa, dpa + size) range */
     if (size == 0 || dpa_offset + size < dpa_offset ||
-        dpa_offset + size > ct3d->cxl_dstate.mem_size) {
+        dpa_offset + size > ct2d->peer_memsize) {
         return MEMTX_ERROR;
     }
 
@@ -1497,6 +1511,49 @@ static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
 }
 
 /*
+ * Exchange local memory sizes so the device knows if a remote access will be
+ * OOB. This should be run in the cxl-accel realization function and only called
+ * by the device. WLOG, the device puts its region size in a frame affixed with
+ * the OP_SPECIAL opcode and sends it to the peer (host). When the host receives
+ * the frame (see `cxl_accel_handle_frame`), it sets ct2d->peer_memsize and
+ * sends a completion packet containing its local memory size back to the
+ * device.
+ */
+void cxl_accel_exchange_mem_sizes(CXLAccelDev *ct2d)
+{
+    if (!ct2d->peer_connected || ct2d->peer_memsize != 0) {
+        return;
+    }
+
+    const uint64_t local_mem_size = ct2d->parent_obj.cxl_dstate.mem_size;
+
+    cxl_accel_msg_hdr hdr = { .opcode = OP_SPECIAL,
+                              .tag = 0,
+                              .status = STATUS_OK,
+                              .offset = 0, /* unused */
+                              .payload_len = sizeof(local_mem_size) };
+
+    if (!cxl_accel_tag_alloc(ct2d, hdr.opcode, hdr.offset, hdr.payload_len,
+                             &hdr.tag)) {
+        return;
+    }
+    CXLAccelOutstandingReq *req = &ct2d->outstanding[hdr.tag];
+
+    cxl_accel_queue_tx(ct2d, &hdr, &local_mem_size, sizeof(local_mem_size));
+    qemu_mutex_lock(&ct2d->req_lock);
+    while (req->state == CXL_ACCEL_REQ_PENDING) {
+        qemu_mutex_unlock(&ct2d->req_lock);
+        qemu_event_wait(&req->complete);
+        qemu_mutex_lock(&ct2d->req_lock);
+    }
+    ct2d->peer_memsize = req->completion_data;
+    /* Inline the tag free, since we have req_lock already */
+    req->state = CXL_ACCEL_REQ_FREE;
+    req->has_waiter = false;
+    qemu_mutex_unlock(&ct2d->req_lock);
+}
+
+/*
  * Device realization for cxl_accel, where the majority of the body is copied
  * from ct3_realize(). Opt for inlining over a function call so that we can use
  * the type 2 build_dvsecs(), which sets different capability registers than
@@ -1586,6 +1643,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ct2d->peer_connected = false;
     ct2d->connect_pending = false;
     ct2d->rx_len = 0;
+    ct2d->peer_memsize = 0;
     g_queue_init(&ct2d->tx_queue);
     ct2d->tx_inflight = NULL;
     ct2d->tx_pos = 0;
@@ -1691,6 +1749,9 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
             cxl_accel_cleanup_socket_state(ct2d);
             return;
         }
+
+        /* socket connection is up- exchange memory backend sizes */
+        cxl_accel_exchange_mem_sizes(ct2d);
     }
 
     return;

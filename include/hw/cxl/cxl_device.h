@@ -438,6 +438,7 @@ typedef struct cxl_accel_msg_hdr {
 #define OP_READ       0x00
 #define OP_WRITE      0x01
 #define OP_COMPLETION 0x02
+#define OP_SPECIAL    0x03
 
 /* Status codes for OP_COMPLETION */
 #define STATUS_OK       0x00
@@ -518,6 +519,12 @@ struct CXLAccelDev {
     bool connect_pending;
     size_t rx_len;
     uint8_t rx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+
+    /*
+     * How much memory does the peer have? Useful for detecting OOB accesses
+     * without having to make the request over the socket.
+     */
+    uint64_t peer_memsize;
 
     /*
      * Outbound frames awaiting transmission, in FIFO order. A queue (rather
@@ -670,6 +677,7 @@ bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
 bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
                          uint32_t len, uint8_t *tag_out);
 void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag);
+void cxl_accel_exchange_mem_sizes(CXLAccelDev *ct2d);
 
 uint64_t cxl_device_get_timestamp(CXLDeviceState *cxlds);
 
