@@ -55,8 +55,8 @@
 #define STATUS_PENDING 0xFF /* same as cxl_type2_test.c */
 
 /* Memory sizes, with offsets for testing OOB accesses */
-#define NORMAL_MEM_SIZE 256 /* 256 MiB */
-#define SMALL_MEM_SIZE  128 /* 128 MiB */
+#define NORMAL_MEM_SIZE 256                    /* 256 MiB */
+#define SMALL_MEM_SIZE  128                    /* 128 MiB */
 #define ASYM_OOB_OFFSET (128ULL * 1024 * 1024) /* OOB for small memory size */
 #define OOB_OFFSET      (512ULL * 1024 * 1024) /* OOB for both memory sizes */
 
@@ -417,7 +417,7 @@ static void test_asymmetric_backends(void)
     /* Issue the read from the host */
     qom_set_uint(host, "x-cxl-accel-len", SEED_LEN);
     qom_set_uint(host, "x-cxl-accel-read", ASYM_OOB_OFFSET);
-    tag = qom_get_uint(dev, "x-cxl-accel-last-request-tag");
+    tag = qom_get_uint(host, "x-cxl-accel-last-request-tag");
 
     /* Host read comes back OK, not STATUS_ERR_OOB */
     g_assert_cmpint(poll_tag_completion(host, tag), ==, STATUS_OK);
@@ -551,10 +551,10 @@ static void test_shared_iothread_roundtrip(void)
 {
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
-    g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_IOTHREAD_CMD, NORMAL_MEM_SIZE, sock_path, "host");
-    g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_IOTHREAD_CMD, NORMAL_MEM_SIZE, sock_path, "device");
+    g_autofree char *host_cmd = g_strdup_printf(
+        QEMU_ACCEL_IOTHREAD_CMD, NORMAL_MEM_SIZE, sock_path, "host");
+    g_autofree char *dev_cmd = g_strdup_printf(
+        QEMU_ACCEL_IOTHREAD_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     QTestState *host, *dev;
     uint8_t tag;
 
