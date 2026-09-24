@@ -49,6 +49,9 @@
 #define SEED_LEN  37     /* arbitrary, matches the read-write test */
 #define IN_BOUNDS 0x1000 /* an offset comfortably inside the 256M backend */
 
+/* Size the fake peer reports; same as the device's own backend */
+#define FAKE_PEER_MEM_SIZE (256ULL * 1024 * 1024)
+
 /* Usable tags are 1..255; the 256th concurrent request must be refused. */
 #define USABLE_TAGS 255
 
@@ -65,12 +68,6 @@ typedef struct QEMU_PACKED {
     uint64_t offset;
     uint32_t payload_len;
 } accel_hdr;
-
-/* Frame to travel over the socket, copied from cxl_type2.c */
-typedef struct CXLAccelTxFrame {
-    size_t size;
-    uint8_t data[];
-} CXLAccelTxFrame;
 
 QEMU_BUILD_BUG_ON(sizeof(accel_hdr) != HDR_SIZE);
 
@@ -248,82 +245,68 @@ static bool recv_request(int fd, accel_hdr *hdr)
 }
 
 /*
- * During realization, the device (client) sends its local memsize to the host
- * (us). Reply back with our local memsize to complete the handshake. Do this
- * before issuing any requests on behalf of the device, as attempting to read
- * the result will yield the OP_SPECIAL packet instead of the desired
- * read/write.
+ * Every time the device (client) connects, its first frame is an OP_SPECIAL
+ * carrying its local memsize. Check that, then reply with our memsize to
+ * complete the handshake. Do this before reading any requests the test issues
+ * on behalf of the device, since the OP_SPECIAL frame is ahead of them on the
+ * stream.
  */
 static void complete_handshake(int conn_fd)
 {
-    const size_t frame_len = sizeof(uint64_t) + sizeof(accel_hdr);
-    g_autofree CXLAccelTxFrame *frame = NULL;
     accel_hdr req_hdr;
+    uint64_t dev_size;
 
-    frame = g_malloc(sizeof(CXLAccelTxFrame) + frame_len);
-    g_assert_true(recv_all(conn_fd, frame->data, frame_len, CONN_TIMEOUT_MS));
-    memcpy(&req_hdr, frame->data, sizeof(accel_hdr));
-
+    g_assert_true(recv_all(conn_fd, &req_hdr, HDR_SIZE, CONN_TIMEOUT_MS));
     g_assert_cmpint(req_hdr.opcode, ==, OP_SPECIAL);
-    const uint64_t mem_size = 256 * 1024 * 1024;
+    g_assert_cmpint(req_hdr.payload_len, ==, sizeof(dev_size));
+    g_assert_true(
+        recv_all(conn_fd, &dev_size, sizeof(dev_size), CONN_TIMEOUT_MS));
+    g_assert_cmphex(dev_size, ==, FAKE_PEER_MEM_SIZE);
+
+    const uint64_t mem_size = FAKE_PEER_MEM_SIZE;
     const accel_hdr reply_hdr = { .opcode = OP_COMPLETION,
                                   .tag = req_hdr.tag,
                                   .offset = req_hdr.offset, /* unused */
                                   .payload_len = sizeof(mem_size) };
 
-    g_autofree CXLAccelTxFrame *resp =
-        g_malloc(sizeof(CXLAccelTxFrame) + frame_len);
-    resp->size = frame_len;
-    memcpy(resp->data, &reply_hdr, sizeof(reply_hdr));
-    memcpy(resp->data + sizeof(reply_hdr), &mem_size, sizeof(mem_size));
-
-    send_all(conn_fd, resp->data, resp->size);
+    send_all(conn_fd, &reply_hdr, HDR_SIZE);
+    send_all(conn_fd, &mem_size, sizeof(mem_size));
 }
 
-typedef struct HandshakeThreadArg {
-    int listen_fd;
-    int conn_fd; /* out */
-} HandshakeThreadArg;
-
-static gpointer handshake_thread_fn(void *data)
+/* Bounded wait until the device has recorded our size from the handshake */
+static void wait_peer_memsize(QTestState *qts)
 {
-    HandshakeThreadArg *arg = data;
+    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
 
-    arg->conn_fd = fake_peer_accept(arg->listen_fd);
-    complete_handshake(arg->conn_fd);
-    return NULL;
+    while (qom_get_uint(qts, "x-cxl-accel-peer-memsize") == 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+    g_assert_cmphex(qom_get_uint(qts, "x-cxl-accel-peer-memsize"), ==,
+                    FAKE_PEER_MEM_SIZE);
 }
 
 /*
  * Common setup: bind the fake-peer socket, launch the device-role QEMU, accept
- * its connection, answer the realize-time handshake and wait until the device
- * reports the peer as connected.
+ * its connection, answer the handshake and wait until the device has both
+ * reported the peer as connected and learned its size.
  *
- * cxl_accel_exchange_mem_sizes() runs synchronously inside the device's
- * realize() and blocks until it gets a reply. QEMU doesn't send the qtest/QMP
- * greeting until every device finishes realizing, so qtest_init() below won't
- * return until that handshake is answered. Accept the connection and answer the
- * handshake on a background thread so it runs concurrently with the blocking
- * qtest_init() call, instead of after it.
+ * realize() connects to our listening socket but doesn't wait on the
+ * handshake, so qtest_init() returns with the OP_SPECIAL frame waiting for us.
  */
 static QTestState *xport_start(const char *tmpdir, const char *sock_path,
                                int *listen_fd, int *conn_fd)
 {
     g_autofree char *cmd = g_strdup_printf(QEMU_XPORT_CMD, sock_path);
-    HandshakeThreadArg arg;
-    GThread *thread;
     QTestState *qts;
 
     *listen_fd = fake_peer_listen(sock_path);
-    arg.listen_fd = *listen_fd;
-    arg.conn_fd = -1;
-
-    thread = g_thread_new("xport-handshake", handshake_thread_fn, &arg);
     qts = qtest_init(cmd);
-    g_thread_join(thread);
 
-    *conn_fd = arg.conn_fd;
+    *conn_fd = fake_peer_accept(*listen_fd);
+    complete_handshake(*conn_fd);
     wait_peer_connected(qts);
+    wait_peer_memsize(qts);
     return qts;
 }
 
@@ -375,6 +358,14 @@ static void test_malformed_frame(void)
     g_assert_cmpint(poll_tag_completion(qts, tag, 5), ==, STATUS_ERR_CONN);
     /* ...and the device closes and reconnects, proving the stream was reset. */
     reconn_fd = fake_peer_accept(listen_fd);
+
+    /*
+     * The old peer's size was forgotten with the old connection, and the new
+     * connection prompts the device to start another handshake
+     */
+    g_assert_cmpuint(qom_get_uint(qts, "x-cxl-accel-peer-memsize"), ==, 0);
+    complete_handshake(reconn_fd);
+    wait_peer_memsize(qts);
 
     close(reconn_fd);
     xport_cleanup(qts, listen_fd, conn_fd, sock_path, tmpdir);
