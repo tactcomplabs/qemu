@@ -68,9 +68,7 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
         return;
     }
 
-    cxl_accel_exchange_mem_sizes(ct2d);
-
-    if (!cxl_accel_tag_alloc(ct2d, OP_READ, offset, len, &tag)) {
+    if (!cxl_accel_tag_alloc(ct2d, OP_READ, offset, len, false, &tag)) {
         error_setg(errp, "cxl-accel-test: cannot send read, "
                          "no free tags available");
         return;
@@ -116,9 +114,7 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
         return;
     }
 
-    cxl_accel_exchange_mem_sizes(ct2d);
-
-    if (!cxl_accel_tag_alloc(ct2d, OP_WRITE, offset, len, &tag)) {
+    if (!cxl_accel_tag_alloc(ct2d, OP_WRITE, offset, len, false, &tag)) {
         error_setg(errp, "cxl-accel-test: cannot send write, "
                          "no free tags available");
         return;

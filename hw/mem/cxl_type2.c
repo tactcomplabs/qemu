@@ -933,9 +933,14 @@ void cxl_accel_queue_tx(CXLAccelDev *ct2d, const struct cxl_accel_msg_hdr *hdr,
  * recording the request's opcode/offset/len for later reference. Returns
  * false if all 255 tags are currently pending. There is no blocking/waiting
  * fallback, so the caller must refuse to send if no tag is provided
+ *
+ * `has_waiter` says whether a thread will block on the entry and free the tag
+ * itself. Entries without one (the memsize handshake, requests injected by
+ * the cxl-accel-test subclass) may be reclaimed by cxl_accel_reset() once
+ * resolved.
  */
 bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
-                         uint32_t len, uint8_t *tag_out)
+                         uint32_t len, bool has_waiter, uint8_t *tag_out)
 {
     QEMU_LOCK_GUARD(&ct2d->req_lock);
 
@@ -956,7 +961,7 @@ bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
         req->deadline_ms =
             qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + CXL_ACCEL_REQ_TIMEOUT_MS;
         req->conn_id = ct2d->curr_conn_id;
-        req->has_waiter = true;
+        req->has_waiter = has_waiter;
 
         /*
          * Arm the entry's event while still holding req_lock and before the
@@ -1032,7 +1037,7 @@ static MemTxResult cxl_accel_mmio_access(PCIDevice *d, hwaddr host_addr,
      * retrying here would burn a vCPU waiting on tags that only completions
      * can release.
      */
-    if (!cxl_accel_tag_alloc(ct2d, opcode, dpa_offset, size, &tag)) {
+    if (!cxl_accel_tag_alloc(ct2d, opcode, dpa_offset, size, true, &tag)) {
         return MEMTX_ERROR;
     }
     req = &ct2d->outstanding[tag];

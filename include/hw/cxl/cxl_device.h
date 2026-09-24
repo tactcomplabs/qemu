@@ -490,7 +490,10 @@ typedef struct CXLAccelOutstandingReq {
      */
     QemuEvent complete;
 
-    /* true if there is a current thread waiting on this result */
+    /*
+     * true if a thread will block on this entry and free the tag itself;
+     * set by cxl_accel_tag_alloc()'s caller
+     */
     bool has_waiter;
 
     /* Deadline in QEMU_CLOCK_REALTIME ms; valid only when state == PENDING */
@@ -668,7 +671,7 @@ void ct3d_registers(void);
 /*
  * Function declarations for cxl_type2.c, exported so that
  * hw/mem/cxl_type2_test.c (the cxl-accel-test QOM subclass used only by
- * tests/qtest/cxl-type2-test.c) can use them without duplicating logic.
+ * tests/qtest/cxl-type2-*) can use them without duplicating logic.
  */
 void cxl_accel_queue_tx(CXLAccelDev *ct2d, const struct cxl_accel_msg_hdr *hdr,
                         const void *payload, uint32_t len);
@@ -677,9 +680,8 @@ bool cxl_accel_write_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
 bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
                         uint8_t *data);
 bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
-                         uint32_t len, uint8_t *tag_out);
+                         uint32_t len, bool has_waiter, uint8_t *tag_out);
 void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag);
-void cxl_accel_exchange_mem_sizes(CXLAccelDev *ct2d);
 
 uint64_t cxl_device_get_timestamp(CXLDeviceState *cxlds);
 
