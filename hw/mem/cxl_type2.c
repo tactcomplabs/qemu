@@ -1559,6 +1559,19 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     }
 
     // local accesses to the region accessible by peers go through BAR 5, set up below
+    HostMemoryBackend *local_backend = ct2d->parent_obj.hostvmem
+                                    ? ct2d->parent_obj.hostvmem
+                                    : ct2d->parent_obj.hostpmem;
+    // NOTE: removed PCI_BASE_ADDRESS_MEM_TYPE_64, because there is no room for a double word 
+    // in config space at BAR 5. There are only 6 BARs available and BARs 1-4 and 6 are in use, 
+    // so using a double word at BAR 5 would overflow into BAR 6 which is reserved for 
+    // PCI_ROM_SLOT, so it violates spec
+    if (local_backend) {
+        MemoryRegion *local_mem = host_memory_backend_get_memory(local_backend);
+        pci_register_bar(pdev, 5, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_PREFETCH,
+                        local_mem);
+    }
+    /*
     MemoryRegion * local_vmem = host_memory_backend_get_memory(ct2d->parent_obj.hostvmem);
     if (local_vmem) {
         pci_register_bar(
@@ -1566,6 +1579,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
             PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH,
             local_vmem);
     }
+    */
 
     /* DOE Initailization */
     pcie_doe_init(pdev, &ct3d->doe_cdat, 0x190, doe_cdat_prot, true, 0);
