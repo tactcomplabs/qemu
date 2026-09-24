@@ -1558,6 +1558,15 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
         msix_vector_use(pdev, i);
     }
 
+    // local accesses to the region accessible by peers go through BAR 5, set up below
+    MemoryRegion * local_vmem = host_memory_backend_get_memory(ct2d->parent_obj.hostvmem);
+    if (local_vmem) {
+        pci_register_bar(
+            pdev, 5, 
+            PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH,
+            local_vmem);
+    }
+
     /* DOE Initailization */
     pcie_doe_init(pdev, &ct3d->doe_cdat, 0x190, doe_cdat_prot, true, 0);
 
