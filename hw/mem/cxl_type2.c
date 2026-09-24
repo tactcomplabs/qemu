@@ -246,7 +246,7 @@ static void cxl_accel_rearm_socket(CXLAccelDev *ct2d);
 static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool reconnect);
 static void cxl_accel_read_cb(void *opaque);
 static void cxl_accel_write_cb(void *opaque);
-static void cxl_accel_transport_reset(CXLAccelDev *ct2d);
+static void cxl_accel_link_up(CXLAccelDev *ct2d);
 static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d);
 static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp);
 static void cxl_accel_reconnect_timer_cb(void *opaque);
@@ -335,6 +335,24 @@ static void cxl_accel_rearm_socket(CXLAccelDev *ct2d)
 }
 
 /*
+ * Resolve a pending request with STATUS_ERR_CONN and wake its waiter, if any.
+ * The memsize handshake has no requester left to read the result and free the
+ * tag, so its tag is released here instead.
+ *
+ * Caller must hold req_lock.
+ */
+static void cxl_accel_fail_req(CXLAccelOutstandingReq *req)
+{
+    req->state = CXL_ACCEL_REQ_COMPLETE;
+    req->completion_status = STATUS_ERR_CONN;
+    qemu_event_set(&req->complete);
+
+    if (req->opcode == OP_SPECIAL) {
+        req->state = CXL_ACCEL_REQ_FREE;
+    }
+}
+
+/*
  * Invalidate all pending requests, setting the status field to STATUS_ERR_CONN
  *
  * The motivation for this is handling the case when the connection drops after
@@ -362,9 +380,7 @@ static void cxl_accel_invalidate_pending_reqs(CXLAccelDev *ct2d)
     for (int i = 1; i < CXL_ACCEL_TAG_COUNT; i++) {
         req = &ct2d->outstanding[i];
         if (req->state == CXL_ACCEL_REQ_PENDING) {
-            req->state = CXL_ACCEL_REQ_COMPLETE;
-            req->completion_status = STATUS_ERR_CONN;
-            qemu_event_set(&req->complete);
+            cxl_accel_fail_req(req);
         }
     }
 }
@@ -391,6 +407,17 @@ static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
     ct2d->peer_connected = false;
     ct2d->connect_pending = false;
     ct2d->rx_len = 0;
+
+    /*
+     * Zero out peer_memsize, blocking any remote access on the new connection
+     * until the new handshake completes.
+     *
+     * NOTE: Unsure if this is needed, but it's a good safety check.
+     * If later on we have multiple devices (each with different sizes)
+     * connecting to the same host, this is necessary to guard against stale
+     * memsizes.
+     */
+    qatomic_set(&ct2d->peer_memsize, 0);
 
     /*
      * Destroy both queued and pending transactions. Requests are invalidated
@@ -823,9 +850,7 @@ static void cxl_accel_write_cb(void *opaque)
 
         ct2d->connect_pending = false;
         ct2d->peer_connected = true;
-        trace_cxl_accel_peer_connected(ct2d->socket_path,
-                                       ct2d->socket_role_str);
-        cxl_accel_rearm_socket(ct2d);
+        cxl_accel_link_up(ct2d);
         return;
     }
 
@@ -1107,9 +1132,12 @@ static MemTxResult cxl_accel_mmio_access(PCIDevice *d, hwaddr host_addr,
         return MEMTX_ERROR;
     }
 
-    /* Overflow-safe bounds check across the whole [dpa, dpa + size) range */
+    /*
+     * Overflow-safe bounds check across the whole [dpa, dpa + size) range.
+     * peer_memsize is 0 until the handshake completes, which fails everything.
+     */
     if (size == 0 || dpa_offset + size < dpa_offset ||
-        dpa_offset + size > ct2d->peer_memsize) {
+        dpa_offset + size > qatomic_read(&ct2d->peer_memsize)) {
         return MEMTX_ERROR;
     }
 
@@ -1172,8 +1200,9 @@ static MemTxResult cxl_accel_mmio_access(PCIDevice *d, hwaddr host_addr,
     }
     status = req->completion_status;
     result = req->completion_data;
-    /* Inline cxl_accel_tag_free(), since req_lock is not recursive */
-    req->state = CXL_ACCEL_REQ_FREE;
+
+    /* Free the tag for future transactions */
+    cxl_accel_tag_free(ct2d, tag);
     req->has_waiter = false;
     qemu_mutex_unlock(&ct2d->req_lock);
 
@@ -1223,9 +1252,9 @@ static MemTxResult cxl_accel_mmio_write(PCIDevice *d, hwaddr host_addr,
  *
  * Like cxl_accel_invalidate_pending_reqs(), this resolves entries without
  * freeing their tags: the requester still has to read the result out, and it
- * releases the tag itself once it has. Entries nobody is waiting on (requests
- * injected by the cxl-accel-test subclass) are reclaimed wholesale by
- * cxl_accel_transport_reset().
+ * releases the tag itself once it has. The handshake is the exception (see
+ * cxl_accel_fail_req()). Other entries nobody is waiting on (requests injected
+ * by the cxl-accel-test subclass) are reclaimed by cxl_accel_reset().
  */
 static void cxl_accel_watchdog_cb(void *opaque)
 {
@@ -1239,9 +1268,7 @@ static void cxl_accel_watchdog_cb(void *opaque)
             CXLAccelOutstandingReq *req = &ct2d->outstanding[i];
             if (req->state == CXL_ACCEL_REQ_PENDING &&
                 now >= req->deadline_ms) {
-                req->state = CXL_ACCEL_REQ_COMPLETE;
-                req->completion_status = STATUS_ERR_CONN;
-                qemu_event_set(&req->complete);
+                cxl_accel_fail_req(req);
                 reset_conn |= (req->conn_id == ct2d->curr_conn_id);
             }
         }
@@ -1263,51 +1290,31 @@ static void cxl_accel_watchdog_cb(void *opaque)
 }
 
 /*
- * Bring the transport back to a quiescent state. Runs on the IOThread, which
- * is the only thread allowed to touch rx state, the in-flight frame, and the
- * fd handlers.
+ * Release tags whose request resolved with nobody left to free them (requests
+ * injected by the cxl-accel-test subclass and never released). Pending entries
+ * and entries a thread is still waiting on are left alone.
+ *
+ * This is all a device reset does to the transport. The link to the peer is
+ * emulation plumbing, not device state: requests in flight are still answered
+ * by the peer (or failed by the watchdog), and the peer's size is still valid.
+ * Clearing rx/tx state under a live connection would instead cut a frame in
+ * half and desync the stream, and failing in-flight requests early would let
+ * their tags be reused while stale completions are still on the wire.
+ *
+ * Can be called from a vCPU thread (a guest config write reaching
+ * bus_cold_reset(), hw/pci/pci_bridge.c), so it is lock-based only.
  */
-static void cxl_accel_transport_reset_bh(void *opaque)
+static void cxl_accel_reclaim_orphan_tags(CXLAccelDev *ct2d)
 {
-    CXLAccelDev *ct2d = opaque;
+    QEMU_LOCK_GUARD(&ct2d->req_lock);
 
-    ct2d->rx_len = 0;
-    cxl_accel_drop_inflight(ct2d);
-    WITH_QEMU_LOCK_GUARD(&ct2d->tx_lock)
-    {
-        cxl_accel_clear_tx_queue(ct2d);
-    }
+    for (int i = 1; i < CXL_ACCEL_TAG_COUNT; i++) {
+        CXLAccelOutstandingReq *req = &ct2d->outstanding[i];
 
-    /*
-     * Reclaim every tag, including ones left allocated by a timeout or a
-     * connection drop. Nothing can be waiting on them: reset resolved all
-     * pending requests before scheduling this, and the peer that could have
-     * completed them is on the far side of a link we are about to re-arm.
-     */
-    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
-    {
-        for (int i = CXL_ACCEL_TAG_COUNT - 1; i >= 0; i--) {
-            if (!ct2d->outstanding[i].has_waiter) {
-                ct2d->outstanding[i].state = CXL_ACCEL_REQ_FREE;
-                ct2d->next_tag_hint = i;
-            }
+        if (req->state == CXL_ACCEL_REQ_COMPLETE && !req->has_waiter) {
+            cxl_accel_tag_free(ct2d, i);
         }
     }
-
-    cxl_accel_rearm_socket(ct2d);
-}
-
-static void cxl_accel_transport_reset(CXLAccelDev *ct2d)
-{
-    /*
-     * Wake anyone blocked on a request before the IOThread tears the tables
-     * down, then leave the rest to it. This can be called from a vCPU thread
-     * (a guest config write reaching bus_cold_reset(), hw/pci/pci_bridge.c),
-     * so it must be lock-based only and must not touch fd handlers, the
-     * in-flight frame, or rx state directly.
-     */
-    cxl_accel_invalidate_pending_reqs(ct2d);
-    aio_bh_schedule_oneshot(ct2d->ctx, cxl_accel_transport_reset_bh, ct2d);
 }
 
 static void cxl_accel_reset(DeviceState *dev)
@@ -1319,7 +1326,7 @@ static void cxl_accel_reset(DeviceState *dev)
 
     cxl_component_register_init_common(reg_state, write_msk, CXL3_TYPE2_DEVICE);
     cxl_device_register_init_common(&ct3d->cxl_dstate);
-    cxl_accel_transport_reset(ct2d);
+    cxl_accel_reclaim_orphan_tags(ct2d);
 }
 
 /* Set up listener socket at socket_path on host */
@@ -1800,6 +1807,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
          * fatal: cxl_accel_device_try_connect() arms the reconnect timer
          * instead of setting errp, so realize() still succeeds and the
          * transport comes up in the background once the peer is reachable.
+         * Either way the memsize handshake starts when the link comes up.
          */
         cxl_accel_device_try_connect(ct2d, errp);
 
