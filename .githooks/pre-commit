@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Pre-commit hook: run scripts/checkpatch.pl against the staged diff and
+# reject the commit if it reports style errors.
+#
+# This is the local, non-Claude-Code equivalent of the checkpatch PostToolUse
+# hook Claude Code runs during editing (see ../../.claude/hooks/checkpatch-qemu.sh
+# at the top level of the base repo) - it exists so the same QEMU style
+# guidelines are enforced for every contributor, regardless of tooling.
+#
+# One-time setup (run once per clone of this repo):
+#   git config core.hooksPath .githooks
+#
+# Bypass for a single commit (e.g. an intentional WIP commit you'll clean up
+# before opening a PR):
+#   git commit --no-verify
+set -u
+
+repo_root="$(git rev-parse --show-toplevel)"
+checkpatch="$repo_root/scripts/checkpatch.pl"
+
+if [ ! -x "$checkpatch" ]; then
+    echo "pre-commit: $checkpatch not found or not executable, skipping checkpatch" >&2
+    exit 0
+fi
+
+# Diff only what's staged (not unstaged working-tree edits), against the
+# current HEAD, or the empty tree for a repo's very first commit. checkpatch
+# is run in patch mode so it only flags lines the commit actually touches,
+# not pre-existing violations elsewhere in the file.
+if git rev-parse --verify -q HEAD >/dev/null; then
+    against=HEAD
+else
+    against="$(git hash-object -t tree /dev/null)"
+fi
+
+output="$(git diff-index -p -M --cached "$against" -- | "$checkpatch" --no-tree --no-signoff -)"
+status=$?
+
+# This checkpatch.pl has no --ignore=TYPE like Linux's does, so filter out
+# checks that don't apply to this repo instead of patching the vendored
+# script. "does MAINTAINERS need updating?" fires on every added/deleted
+# file, but this repo doesn't maintain a MAINTAINERS file - it's always a
+# false positive here. It's a WARNING (not an ERROR), so it never affects
+# $status; drop the 4-line block (the WARNING line plus its 3 lines of
+# context) purely to cut display noise.
+printf '%s\n' "$output" | awk '
+    /^WARNING: added, moved or deleted file\(s\), does MAINTAINERS need updating\?$/ { skip = 3; dropped++; next }
+    skip > 0 { skip--; next }
+    /^total: / {
+        n = split($0, parts, ", ")
+        split(parts[2], w, " ")
+        errs = parts[1]; sub(/^total: /, "", errs); sub(/ errors$/, "", errs)
+        w[1] -= dropped
+        was_clean = (errs + 0 == 0 && w[1] == 0)
+        line = parts[1] ", " w[1] " " w[2]
+        for (i = 3; i <= n; i++) line = line ", " parts[i]
+        print line
+        next
+    }
+    # The "has style problems" trailer is only accurate against the
+    # unfiltered counts above; swap it for the "no obvious style problems"
+    # message when filtering brought the real total down to zero.
+    / has style problems, please review\./ {
+        if (was_clean) {
+            pfx = $0
+            sub(/ has style problems.*$/, "", pfx)
+            print pfx " has no obvious style problems and is ready for submission."
+            trailer_skip = 2
+        } else {
+            print
+        }
+        next
+    }
+    trailer_skip > 0 { trailer_skip--; next }
+    { print }
+'
+
+if [ "$status" -ne 0 ]; then
+    cat >&2 <<'MSG'
+
+pre-commit: checkpatch.pl flagged style errors above; commit rejected.
+Fix them, or bypass this check with `git commit --no-verify`.
+MSG
+    exit 1
+fi
