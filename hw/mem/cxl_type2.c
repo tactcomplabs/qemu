@@ -1363,10 +1363,11 @@ static bool cxl_accel_set_role(CXLAccelDev *ct2d, Error **errp)
  * listening yet" rather than a real configuration problem.
  * ECONNREFUSED = server socket hasn't run bind() and listen() yet
  * ENOENT = socket file doesn't exist yet
+ * EAGAIN = write buffer empty / send buffer full
  */
 static bool cxl_accel_connect_err_is_retryable(int err)
 {
-    return err == ECONNREFUSED || err == ENOENT;
+    return err == ECONNREFUSED || err == ENOENT || err == EAGAIN;
 }
 
 static void cxl_accel_arm_reconnect_timer(CXLAccelDev *ct2d)
