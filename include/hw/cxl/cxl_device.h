@@ -527,7 +527,10 @@ struct CXLAccelDev {
 
     /*
      * How much memory does the peer have? Useful for detecting OOB accesses
-     * without having to make the request over the socket.
+     * without having to make the request over the socket. Learned by the
+     * OP_SPECIAL handshake on every connection (cxl_accel_start_handshake())
+     * and zeroed when the link drops, so 0 means "not known yet". Written by
+     * the IOThread and read by vCPU threads, hence accessed with qatomic_*.
      */
     uint64_t peer_memsize;
 

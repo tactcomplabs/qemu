@@ -14,6 +14,8 @@ cxl_accel_peer_connected(const char *socket_path, const char *role) "path=%s rol
 cxl_accel_peer_disconnected(const char *socket_path, const char *reason, bool will_reconnect) "path=%s reason=%s will_reconnect=%d"
 cxl_accel_reconnect_scheduled(const char *socket_path, uint32_t attempt) "path=%s attempt=%u"
 cxl_accel_connect_fatal(const char *socket_path, const char *reason) "path=%s reason=%s"
+cxl_accel_handshake_sent(const char *socket_path, uint8_t tag, uint64_t local_size) "path=%s tag=%u local_size=0x%" PRIx64
+cxl_accel_peer_memsize(const char *socket_path, uint64_t peer_size) "path=%s peer_size=0x%" PRIx64
 cxl_accel_frame_read(uint8_t tag, uint64_t offset, uint32_t len) "tag=%u offset=0x%" PRIx64 " len=%u"
 cxl_accel_frame_write(uint8_t tag, uint64_t offset, uint32_t len) "tag=%u offset=0x%" PRIx64 " len=%u"
 cxl_accel_frame_completion_recv(uint8_t tag, uint64_t offset, uint32_t len) "tag=%u offset=0x%" PRIx64 " len=%u"

@@ -624,7 +624,24 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         req->completion_status = hdr->status;
         req->completion_data = 0;
 
-        if (req->opcode == OP_READ || req->opcode == OP_SPECIAL) {
+        if (req->opcode == OP_SPECIAL) {
+            /*
+             * Memsize handshake reply carrying the peer's size. Nobody waits
+             * on this tag, so release it here rather than marking it COMPLETE.
+             */
+            if (hdr->status == STATUS_OK &&
+                hdr->payload_len == sizeof(ct2d->peer_memsize)) {
+                uint64_t peer_size;
+
+                memcpy(&peer_size, payload, sizeof(peer_size));
+                qatomic_set(&ct2d->peer_memsize, peer_size);
+                trace_cxl_accel_peer_memsize(ct2d->socket_path, peer_size);
+            }
+            cxl_accel_tag_free(ct2d, hdr->tag);
+            return true;
+        }
+
+        if (req->opcode == OP_READ) {
             /*
              * Hand the payload back to whoever is waiting on this tag rather
              * than storing it locally. For a forwarded guest read, the result
@@ -651,12 +668,24 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         return true; /* no response needed */
     }
 
-    case OP_SPECIAL:
-        rsp.payload_len = sizeof(ct2d->peer_memsize);
+    case OP_SPECIAL: {
+        /*
+         * Memsize handshake request: the payload is the peer's size (length
+         * already checked by cxl_accel_frame_ready()). Record it and answer
+         * with ours, so one round trip informs both sides.
+         */
         const uint64_t local_memsize = ct2d->parent_obj.cxl_dstate.mem_size;
+        uint64_t peer_size;
+
+        memcpy(&peer_size, payload, sizeof(peer_size));
+        qatomic_set(&ct2d->peer_memsize, peer_size);
+        trace_cxl_accel_peer_memsize(ct2d->socket_path, peer_size);
+
+        rsp.payload_len = sizeof(local_memsize);
         rsp_payload = g_malloc(rsp.payload_len);
         memcpy(rsp_payload, &local_memsize, rsp.payload_len);
         break;
+    }
     default:
         return false; /* unknown opcode */
     }
@@ -979,13 +1008,72 @@ bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
     return false;
 }
 
-/* Release a completed (or never-sent) tag back to the allocator. */
+/* Frees tag for future transaction. Caller must hold req_lock */
 void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag)
 {
     if (tag != CXL_ACCEL_TAG_INVALID) {
-        QEMU_LOCK_GUARD(&ct2d->req_lock);
         ct2d->outstanding[tag].state = CXL_ACCEL_REQ_FREE;
     }
+}
+
+/*
+ * Tell the peer how much memory this device has and learn how much it has.
+ *
+ * The device role sends its local size in an OP_SPECIAL frame each time a
+ * connection comes up. The host records it and answers with its own size, and
+ * cxl_accel_handle_frame() records that on this side. Until the reply lands,
+ * peer_memsize is 0 and forwarded accesses fail their bounds check.
+ *
+ * Nothing waits on the reply: the handshake has to work on connections made
+ * by the reconnect timer on the IOThread, which cannot block on its own
+ * traffic. A handshake that is never answered is failed by the watchdog,
+ * which drops the link, and the reconnect retries it.
+ *
+ * Callable from any thread. Queued immediately after the connection is made,
+ * before anyone else can see peer_memsize != 0, so it is always the first
+ * frame this side sends on a connection.
+ */
+static void cxl_accel_start_handshake(CXLAccelDev *ct2d)
+{
+    const uint64_t local_memsize = ct2d->parent_obj.cxl_dstate.mem_size;
+    struct cxl_accel_msg_hdr hdr = {
+        .opcode = OP_SPECIAL,
+        .status = STATUS_OK,
+        .offset = 0, /* unused */
+        .payload_len = sizeof(local_memsize),
+    };
+
+    if (!cxl_accel_tag_alloc(ct2d, OP_SPECIAL, 0, sizeof(local_memsize), false,
+                             &hdr.tag)) {
+        warn_report("cxl-accel: no free tag for memory size handshake");
+        return;
+    }
+
+    trace_cxl_accel_handshake_sent(ct2d->socket_path, hdr.tag, local_memsize);
+    cxl_accel_queue_tx(ct2d, &hdr, &local_memsize, sizeof(local_memsize));
+}
+
+/*
+ * A connection has just been established (sockfd live, not connect_pending).
+ * Start the device role's handshake and let the IOThread install fd handlers
+ * through tx_bh. Callable from any thread, since realize makes the first
+ * connection on the main thread.
+ */
+static void cxl_accel_link_up(CXLAccelDev *ct2d)
+{
+    trace_cxl_accel_peer_connected(ct2d->socket_path, ct2d->socket_role_str);
+
+    if (ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
+        cxl_accel_start_handshake(ct2d);
+    }
+
+    qemu_bh_schedule(ct2d->tx_bh);
+}
+
+/* Install fd handlers from the IOThread for a connection still in progress */
+static void cxl_accel_rearm_bh(void *opaque)
+{
+    cxl_accel_rearm_socket(opaque);
 }
 
 /*
@@ -1400,9 +1488,16 @@ static void cxl_accel_device_try_connect(CXLAccelDev *ct2d, Error **errp)
 
     if (ret == 0) { /* success */
         ct2d->reconnect_attempts = 0;
-        trace_cxl_accel_peer_connected(ct2d->socket_path,
-                                       ct2d->socket_role_str);
-        cxl_accel_rearm_socket(ct2d);
+        /*
+         * This can run on the main thread (realize), so fd handlers are left
+         * to the IOThread either way. A connect still in progress is finished
+         * by write_cb(), which then brings the link up itself.
+         */
+        if (ct2d->connect_pending) {
+            aio_bh_schedule_oneshot(ct2d->ctx, cxl_accel_rearm_bh, ct2d);
+        } else {
+            cxl_accel_link_up(ct2d);
+        }
         return;
     }
 
@@ -1514,49 +1609,6 @@ static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
         ct2d->iothread = NULL;
         ct2d->ctx = NULL;
     }
-}
-
-/*
- * Exchange local memory sizes so the device knows if a remote access will be
- * OOB. This should be run in the cxl-accel realization function and only called
- * by the device. WLOG, the device puts its region size in a frame affixed with
- * the OP_SPECIAL opcode and sends it to the peer (host). When the host receives
- * the frame (see `cxl_accel_handle_frame`), it sets ct2d->peer_memsize and
- * sends a completion packet containing its local memory size back to the
- * device.
- */
-void cxl_accel_exchange_mem_sizes(CXLAccelDev *ct2d)
-{
-    if (!ct2d->peer_connected || ct2d->peer_memsize != 0) {
-        return;
-    }
-
-    const uint64_t local_mem_size = ct2d->parent_obj.cxl_dstate.mem_size;
-
-    cxl_accel_msg_hdr hdr = { .opcode = OP_SPECIAL,
-                              .tag = 0,
-                              .status = STATUS_OK,
-                              .offset = 0, /* unused */
-                              .payload_len = sizeof(local_mem_size) };
-
-    if (!cxl_accel_tag_alloc(ct2d, hdr.opcode, hdr.offset, hdr.payload_len,
-                             &hdr.tag)) {
-        return;
-    }
-    CXLAccelOutstandingReq *req = &ct2d->outstanding[hdr.tag];
-
-    cxl_accel_queue_tx(ct2d, &hdr, &local_mem_size, sizeof(local_mem_size));
-    qemu_mutex_lock(&ct2d->req_lock);
-    while (req->state == CXL_ACCEL_REQ_PENDING) {
-        qemu_mutex_unlock(&ct2d->req_lock);
-        qemu_event_wait(&req->complete);
-        qemu_mutex_lock(&ct2d->req_lock);
-    }
-    ct2d->peer_memsize = req->completion_data;
-    /* Inline the tag free, since we have req_lock already */
-    req->state = CXL_ACCEL_REQ_FREE;
-    req->has_waiter = false;
-    qemu_mutex_unlock(&ct2d->req_lock);
 }
 
 /*
@@ -1755,9 +1807,6 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
             cxl_accel_cleanup_socket_state(ct2d);
             return;
         }
-
-        /* socket connection is up- exchange memory backend sizes */
-        cxl_accel_exchange_mem_sizes(ct2d);
     }
 
     return;
