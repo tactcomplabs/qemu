@@ -323,7 +323,10 @@ static void cxl_accel_test_set_release_tag(Object *obj, Visitor *v,
         return;
     }
 
-    cxl_accel_tag_free(ct2d, tag);
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+    {
+        cxl_accel_tag_free(ct2d, tag);
+    }
 }
 
 /*

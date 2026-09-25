@@ -1702,7 +1702,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 
     if (!ct2d->socket_path) {
         error_setg(errp, "cxl-accel requires socket-path");
-        return;
+        goto err_aer_exit;
     }
 
     ct2d->peer_connected = false;
@@ -1755,7 +1755,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
         ct2d->iothread = iothread_create(iothread_id, errp);
         if (!ct2d->iothread) {
             cxl_accel_cleanup_socket_state(ct2d);
-            return;
+            goto err_aer_exit;
         }
         ct2d->owns_iothread = true;
     } else {
@@ -1773,7 +1773,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 
     if (!cxl_accel_set_role(ct2d, errp)) {
         cxl_accel_cleanup_socket_state(ct2d);
-        return;
+        goto err_aer_exit;
     }
 
     /*
@@ -1789,7 +1789,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
         if (ret < 0) {
             error_setg(errp, "failed to create accelerator listener");
             cxl_accel_cleanup_socket_state(ct2d);
-            return;
+            goto err_aer_exit;
         }
 
         aio_set_fd_handler(ct2d->ctx, ct2d->listen_fd, cxl_accel_accept, NULL,
@@ -1813,12 +1813,14 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 
         if (*errp) {
             cxl_accel_cleanup_socket_state(ct2d);
-            return;
+            goto err_aer_exit;
         }
     }
 
     return;
 
+err_aer_exit:
+    pcie_aer_exit(pdev);
 err_release_cdat:
     cxl_doe_cdat_release(cxl_cstate);
 err_free_special_ops:
