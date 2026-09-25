@@ -412,13 +412,19 @@ static void test_d2h_oob_status(void)
 }
 
 /*
- * Tests a memory read that would be OOB on the host, but not the peer. This
- * exposes a bug where the `cxl-accel` device assumes the peer's backing memory
- * region is the same size as its own. After performing the address translation,
- * the device checks for OOB access by comparing against its own memory size,
- * not the peer where the actual access takes place. If the peer's memory is
- * larger, the device may mistakenly identify the access as OOB and refuse to
- * issue the transaction.
+ * Host (128M) and device (256M) with different memdev sizes. Each side's CXL
+ * window is sized by its own memdev, but accesses land in the peer's, so:
+ *
+ * - A request for a DPA past the end of the host's memory but inside the
+ *   device's is valid on the wire and must be answered. The host's MMIO path
+ *   can't produce one (its HDM decoder ends at 128M, so cxl_type3_dpa() rejects
+ *   it before the peer_memsize check), so it is injected.
+ * - The device's window reaches past the end of the host's memory. Those MMIO
+ *   accesses decode fine locally and must be refused by the peer_memsize
+ *   check, including one straddling the end, without dropping the link.
+ *
+ * qtest_readq() discards the MemTxResult and a failed read returns 0, so each
+ * expected failure is paired with a seeded (nonzero) in-bounds read.
  */
 static void test_asymmetric_backends(void)
 {
@@ -428,7 +434,9 @@ static void test_asymmetric_backends(void)
         g_strdup_printf(QEMU_ACCEL_CMD, SMALL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
         g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
+    const uint64_t host_edge = ASYM_OOB_OFFSET - 8; /* in bounds on host */
     QTestState *host, *dev;
+    uint64_t host_base, dev_base;
     uint8_t tag;
 
     host = qtest_init(host_cmd);
@@ -437,21 +445,56 @@ static void test_asymmetric_backends(void)
     /* Make sure handshake goes through so that we know peer's size */
     wait_peer_memsize(dev, MIB_TO_BYTES(SMALL_MEM_SIZE));
     wait_peer_memsize(host, MIB_TO_BYTES(NORMAL_MEM_SIZE));
+    host_base = mmio_setup(host);
+    dev_base = mmio_setup(dev);
 
-    /* Seed the device's local memory */
+    /*
+     * Case I: Host successfully reads an address outside of its bounds, but
+     * inside the device's. This must be done outside of the MMIO path, as
+     * the bounds check inside cxl_type3_dpa() will fire before the host submits
+     * the transaction.
+     */
     qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
     qom_set_uint(dev, "x-cxl-accel-seed", ASYM_OOB_OFFSET);
-
-    /* Issue the read from the host */
     qom_set_uint(host, "x-cxl-accel-len", SEED_LEN);
     qom_set_uint(host, "x-cxl-accel-read", ASYM_OOB_OFFSET);
-    tag = qom_get_uint(host, "x-cxl-accel-last-request-tag");
 
-    /* Host read comes back OK, not STATUS_ERR_OOB */
+    tag = qom_get_uint(host, "x-cxl-accel-last-request-tag");
     g_assert_cmpint(poll_tag_completion(host, tag), ==, STATUS_OK);
     g_assert_cmphex(qom_get_uint(host, "x-cxl-accel-completion-first8"), ==,
                     expected_first8(ASYM_OOB_OFFSET));
     qom_set_uint(host, "x-cxl-accel-release-tag", tag);
+
+    /*
+     * Case II: MMIO reads from 128 MB host to 256 MB device
+     * Seed the device at the host's decoder edge and test reads at and beyond
+     * the edge. The former should work and the latter should fail without
+     * starting a transaction, since the address is outside the host's decoder
+     * range
+     */
+    qom_set_uint(dev, "x-cxl-accel-len", sizeof(uint64_t));
+    qom_set_uint(dev, "x-cxl-accel-seed", host_edge);
+    g_assert_cmphex(qtest_readq(host, host_base + host_edge), ==,
+                    expected_first8(host_edge));
+    g_assert_cmphex(qtest_readq(host, host_base + ASYM_OOB_OFFSET), ==, 0);
+
+    /*
+     * Case III: MMIO reads from the 256 MB device to 128 MB host
+     * Symmetric case of previous test. This time, the second transaction
+     * should fail due to bounds checking with the device's peer_memsize, since
+     * host_edge + 4 is a valid address within the device's decoder range.
+     */
+    qom_set_uint(host, "x-cxl-accel-len", sizeof(uint64_t));
+    qom_set_uint(host, "x-cxl-accel-seed", host_edge);
+    g_assert_cmphex(qtest_readq(dev, dev_base + host_edge), ==,
+                    expected_first8(host_edge));
+    g_assert_cmphex(qtest_readq(dev, dev_base + host_edge + 4), ==, 0);
+
+    /* Refused writes don't reach the host, and the link survives */
+    qtest_writeq(dev, dev_base + ASYM_OOB_OFFSET - 4, 0);
+    g_assert_true(qom_get_bool(dev, "x-cxl-accel-peer-connected"));
+    g_assert_cmphex(qtest_readq(dev, dev_base + host_edge), ==,
+                    expected_first8(host_edge));
 
     qtest_quit(dev);
     qtest_quit(host);
