@@ -487,6 +487,8 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
     }
 
     if (!vmr && !pmr) {
+        trace_cxl_accel_dpa_reject(dpa_offset, len, parent->cxl_dstate.mem_size,
+                                    !!vmr, !!pmr, "no-backend");
         return false;
     }
 
@@ -497,6 +499,8 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
      */
     if (len == 0 || dpa_offset + len < dpa_offset ||
         dpa_offset + len > parent->cxl_dstate.mem_size) {
+        trace_cxl_accel_dpa_reject(dpa_offset, len, parent->cxl_dstate.mem_size,
+                                    !!vmr, !!pmr, "oob");
         return false;
     }
 
@@ -521,6 +525,8 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
         *as_offset = dpa_offset - vmem_size;
         return true;
     }
+    trace_cxl_accel_dpa_reject(dpa_offset, len, parent->cxl_dstate.mem_size,
+                                !!vmr, !!pmr, "straddle");
     return false;
 }
 
@@ -1568,18 +1574,11 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     // PCI_ROM_SLOT, so it violates spec
     if (local_backend) {
         MemoryRegion *local_mem = host_memory_backend_get_memory(local_backend);
+        memory_region_init_alias(&ct2d->local_bar_mr, OBJECT(pdev), "cxl-accel-local-bar",
+                              local_mem, 0, memory_region_size(local_mem));
         pci_register_bar(pdev, 5, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_PREFETCH,
-                        local_mem);
+                        &ct2d->local_bar_mr);
     }
-    /*
-    MemoryRegion * local_vmem = host_memory_backend_get_memory(ct2d->parent_obj.hostvmem);
-    if (local_vmem) {
-        pci_register_bar(
-            pdev, 5, 
-            PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH,
-            local_vmem);
-    }
-    */
 
     /* DOE Initailization */
     pcie_doe_init(pdev, &ct3d->doe_cdat, 0x190, doe_cdat_prot, true, 0);
