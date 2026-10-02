@@ -4,9 +4,11 @@
  * Spawns two QEMU instances (host role + device role), each with a
  * cxl-accel-test device connected over a real Unix domain socket, and
  * drives the test-only x-cxl-accel-* QOM properties (registered by
- * hw/mem/cxl_type2_test.c) to seed a region on the host, trigger a read from
- * the device, and confirm the correct bytes come back -- with no guest OS,
- * kernel driver, or MMIO-forwarding path involved.
+ * hw/mem/cxl_type2_test.c) to seed a region on one side, trigger a read or
+ * write from the other, and confirm the correct bytes arrive -- with no guest
+ * OS or kernel driver involved. Most tests inject requests directly; the
+ * *_mmio_* tests go through the real MMIO-forwarding path via qtest_readq/
+ * writeq against the CXL fixed memory window.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  * See the COPYING file in the top-level directory.
@@ -17,13 +19,13 @@
 #include "qapi/qmp/qdict.h"
 #include "qapi/qmp/qnum.h"
 
-/* Common machine/topology fragment shared by every launch below. */
+/* Common machine fragment shared by every launch below. */
 #define QEMU_ACCEL_MACHINE                                                     \
     "-machine q35,cxl=on "                                                     \
     "-device pxb-cxl,id=cxl.0,bus=pcie.0,bus_nr=52 "                           \
     "-M cxl-fmw.0.targets.0=cxl.0,cxl-fmw.0.size=4G "                          \
     "-device cxl-rp,id=rp0,bus=cxl.0,chassis=0,slot=0 "                        \
-    "-object memory-backend-ram,id=cxl-mem0,size=256M "                        \
+    "-object memory-backend-ram,id=cxl-mem0,size=%uM "                         \
     "-object memory-backend-ram,id=cxl-lsa0,size=1M "
 
 /* %s = socket path, %s = socket role ("host"/"device") */
@@ -54,8 +56,12 @@
 #define STATUS_ERR_IO  0x02 /* same as cxl_type2.c */
 #define STATUS_PENDING 0xFF /* same as cxl_type2_test.c */
 
-/* An offset past the 256M backend, so the peer fails the access as OOB. */
-#define OOB_OFFSET (512UL * 1024 * 1024)
+/* Memory sizes, with offsets for testing OOB accesses */
+#define NORMAL_MEM_SIZE 256 /* 256 MiB */
+#define SMALL_MEM_SIZE  128 /* 128 MiB */
+#define MIB_TO_BYTES(n) ((uint64_t)(n) * 1024 * 1024)
+#define ASYM_OOB_OFFSET (128ULL * 1024 * 1024) /* OOB for small memory size */
+#define OOB_OFFSET      (512ULL * 1024 * 1024) /* OOB for both memory sizes */
 
 static uint64_t expected_first8(uint64_t offset)
 {
@@ -120,11 +126,30 @@ static void wait_peer_connected(QTestState *qts)
 }
 
 /*
+ * Bounded wait until the memsize handshake on the current connection has
+ * informed this side the peer's size, and check it learned the right one. The
+ * MMIO-forwarding path fails every access until then.
+ */
+static void wait_peer_memsize(QTestState *qts, uint64_t expected)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    uint64_t size = 0;
+
+    while (size == 0) {
+        size = qom_get_uint(qts, "x-cxl-accel-peer-memsize");
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+    g_assert_cmphex(size, ==, expected);
+}
+
+/*
  * Find the HPA the CXL fixed memory window is mapped at by parsing the flat
  * memory tree, rather than hardcoding an address that shifts with the machine
- * config. The CFMW MemoryRegion is named "cxl-fixed-memory-region".
+ * config. The CFMW MemoryRegion is named "cxl-fixed-memory-region". Once found,
+ * instruct the cxl-accel-test device to commit the decoder starting at `base`
  */
-static uint64_t discover_cfmw_base(QTestState *qts)
+static uint64_t mmio_setup(QTestState *qts)
 {
     g_autofree char *out = qtest_hmp(qts, "info mtree -f");
     g_auto(GStrv) lines = g_strsplit(out, "\n", -1);
@@ -139,7 +164,9 @@ static uint64_t discover_cfmw_base(QTestState *qts)
             while (*p == ' ') {
                 p++;
             }
-            return g_ascii_strtoull(p, NULL, 16);
+            uint64_t base = g_ascii_strtoull(p, NULL, 16);
+            qom_set_uint(qts, "x-cxl-accel-commit-decoder", base);
+            return base;
         }
     }
     g_assert_not_reached();
@@ -171,9 +198,9 @@ static void test_d2h_read_roundtrip(void)
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
     g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     QTestState *host, *dev;
     uint8_t tag;
 
@@ -206,9 +233,9 @@ static void test_d2h_write_roundtrip(void)
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
     g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     QTestState *host, *dev;
     uint8_t tag;
 
@@ -248,9 +275,9 @@ static void test_d2h_concurrent_reads(void)
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
     g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
 
     /*
      * Pick offsets far enough apart to ensure the local writes don't overlap.
@@ -307,9 +334,9 @@ static void test_d2h_concurrent_writes(void)
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
     g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     const uint64_t offset_a = 0x1010, offset_b = 0x2020;
     QTestState *host, *dev;
     uint8_t tag_a, tag_b;
@@ -357,9 +384,9 @@ static void test_d2h_oob_status(void)
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
     g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     QTestState *host, *dev;
     uint8_t tag;
 
@@ -385,6 +412,97 @@ static void test_d2h_oob_status(void)
 }
 
 /*
+ * Host (128M) and device (256M) with different memdev sizes. Each side's CXL
+ * window is sized by its own memdev, but accesses land in the peer's, so:
+ *
+ * - A request for a DPA past the end of the host's memory but inside the
+ *   device's is valid on the wire and must be answered. The host's MMIO path
+ *   can't produce one (its HDM decoder ends at 128M, so cxl_type3_dpa() rejects
+ *   it before the peer_memsize check), so it is injected.
+ * - The device's window reaches past the end of the host's memory. Those MMIO
+ *   accesses decode fine locally and must be refused by the peer_memsize
+ *   check, including one straddling the end, without dropping the link.
+ *
+ * qtest_readq() discards the MemTxResult and a failed read returns 0, so each
+ * expected failure is paired with a seeded (nonzero) in-bounds read.
+ */
+static void test_asymmetric_backends(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    g_autofree char *host_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, SMALL_MEM_SIZE, sock_path, "host");
+    g_autofree char *dev_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
+    const uint64_t host_edge = ASYM_OOB_OFFSET - 8; /* in bounds on host */
+    QTestState *host, *dev;
+    uint64_t host_base, dev_base;
+    uint8_t tag;
+
+    host = qtest_init(host_cmd);
+    dev = qtest_init(dev_cmd);
+
+    /* Make sure handshake goes through so that we know peer's size */
+    wait_peer_memsize(dev, MIB_TO_BYTES(SMALL_MEM_SIZE));
+    wait_peer_memsize(host, MIB_TO_BYTES(NORMAL_MEM_SIZE));
+    host_base = mmio_setup(host);
+    dev_base = mmio_setup(dev);
+
+    /*
+     * Case I: Host successfully reads an address outside of its bounds, but
+     * inside the device's. This must be done outside of the MMIO path, as
+     * the bounds check inside cxl_type3_dpa() will fire before the host submits
+     * the transaction.
+     */
+    qom_set_uint(dev, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(dev, "x-cxl-accel-seed", ASYM_OOB_OFFSET);
+    qom_set_uint(host, "x-cxl-accel-len", SEED_LEN);
+    qom_set_uint(host, "x-cxl-accel-read", ASYM_OOB_OFFSET);
+
+    tag = qom_get_uint(host, "x-cxl-accel-last-request-tag");
+    g_assert_cmpint(poll_tag_completion(host, tag), ==, STATUS_OK);
+    g_assert_cmphex(qom_get_uint(host, "x-cxl-accel-completion-first8"), ==,
+                    expected_first8(ASYM_OOB_OFFSET));
+    qom_set_uint(host, "x-cxl-accel-release-tag", tag);
+
+    /*
+     * Case II: MMIO reads from 128 MB host to 256 MB device
+     * Seed the device at the host's decoder edge and test reads at and beyond
+     * the edge. The former should work and the latter should fail without
+     * starting a transaction, since the address is outside the host's decoder
+     * range
+     */
+    qom_set_uint(dev, "x-cxl-accel-len", sizeof(uint64_t));
+    qom_set_uint(dev, "x-cxl-accel-seed", host_edge);
+    g_assert_cmphex(qtest_readq(host, host_base + host_edge), ==,
+                    expected_first8(host_edge));
+    g_assert_cmphex(qtest_readq(host, host_base + ASYM_OOB_OFFSET), ==, 0);
+
+    /*
+     * Case III: MMIO reads from the 256 MB device to 128 MB host
+     * Symmetric case of previous test. This time, the second transaction
+     * should fail due to bounds checking with the device's peer_memsize, since
+     * host_edge + 4 is a valid address within the device's decoder range.
+     */
+    qom_set_uint(host, "x-cxl-accel-len", sizeof(uint64_t));
+    qom_set_uint(host, "x-cxl-accel-seed", host_edge);
+    g_assert_cmphex(qtest_readq(dev, dev_base + host_edge), ==,
+                    expected_first8(host_edge));
+    g_assert_cmphex(qtest_readq(dev, dev_base + host_edge + 4), ==, 0);
+
+    /* Refused writes don't reach the host, and the link survives */
+    qtest_writeq(dev, dev_base + ASYM_OOB_OFFSET - 4, 0);
+    g_assert_true(qom_get_bool(dev, "x-cxl-accel-peer-connected"));
+    g_assert_cmphex(qtest_readq(dev, dev_base + host_edge), ==,
+                    expected_first8(host_edge));
+
+    qtest_quit(dev);
+    qtest_quit(host);
+    unlink(sock_path);
+    rmdir(tmpdir);
+}
+
+/*
  * Both roles initiate at once: the device reads the host's seeded memory while
  * the host concurrently reads the device's seeded memory. Each side is
  * simultaneously an initiator (blocked on its own tag) and a responder
@@ -398,9 +516,9 @@ static void test_bidirectional_reads(void)
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
     g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     /* Distinct offsets with differing low bytes so the two patterns differ. */
     const uint64_t off_host = 0x1010, off_dev = 0x2020;
     QTestState *host, *dev;
@@ -456,9 +574,9 @@ static void test_d2h_concurrent_many(void)
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
     g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     QTestState *host, *dev;
     uint8_t tags[MANY_COUNT];
 
@@ -505,10 +623,10 @@ static void test_shared_iothread_roundtrip(void)
 {
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
-    g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_IOTHREAD_CMD, sock_path, "host");
-    g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_IOTHREAD_CMD, sock_path, "device");
+    g_autofree char *host_cmd = g_strdup_printf(
+        QEMU_ACCEL_IOTHREAD_CMD, NORMAL_MEM_SIZE, sock_path, "host");
+    g_autofree char *dev_cmd = g_strdup_printf(
+        QEMU_ACCEL_IOTHREAD_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     QTestState *host, *dev;
     uint8_t tag;
 
@@ -544,9 +662,9 @@ static void test_d2h_mmio_roundtrip(void)
     g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
     g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
     g_autofree char *host_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "host");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
     g_autofree char *dev_cmd =
-        g_strdup_printf(QEMU_ACCEL_CMD, sock_path, "device");
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
     const uint64_t wval = 0x1122334455667788ULL;
     const uint64_t offset = 0;
     QTestState *host, *dev;
@@ -554,11 +672,8 @@ static void test_d2h_mmio_roundtrip(void)
 
     host = qtest_init(host_cmd);
     dev = qtest_init(dev_cmd);
-    wait_peer_connected(dev);
-
-    /* Map the device's CFMW onto its backend so DPA translation works */
-    base = discover_cfmw_base(dev);
-    qom_set_uint(dev, "x-cxl-accel-commit-decoder", base);
+    wait_peer_memsize(dev, MIB_TO_BYTES(NORMAL_MEM_SIZE));
+    base = mmio_setup(dev);
 
     /* Host seeds offset 0; a forwarded read of the CFMW returns that pattern */
     qom_set_uint(host, "x-cxl-accel-len", sizeof(wval));
@@ -577,6 +692,94 @@ static void test_d2h_mmio_roundtrip(void)
     rmdir(tmpdir);
 }
 
+/*
+ * Mirror of test_d2h_mmio_roundtrip() with the host role as the initiator.
+ * The host never sends the memsize handshake itself; it learns the device's
+ * size from the device's OP_SPECIAL request, so this fails if that request's
+ * payload isn't recorded (every host-side access would fail its bounds check).
+ */
+static void test_h2d_mmio_roundtrip(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    g_autofree char *host_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
+    g_autofree char *dev_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "device");
+    const uint64_t wval = 0x8877665544332211ULL;
+    const uint64_t offset = 0x2000;
+    QTestState *host, *dev;
+    uint64_t base;
+
+    host = qtest_init(host_cmd);
+    dev = qtest_init(dev_cmd);
+    wait_peer_memsize(host, MIB_TO_BYTES(NORMAL_MEM_SIZE));
+    base = mmio_setup(host);
+
+    /* Device seeds offset; a forwarded host read returns that pattern */
+    qom_set_uint(dev, "x-cxl-accel-len", sizeof(wval));
+    qom_set_uint(dev, "x-cxl-accel-seed", offset);
+    g_assert_cmphex(qtest_readq(host, base + offset), ==,
+                    expected_first8(offset));
+
+    /* A forwarded host write lands in the device's backend */
+    qtest_writeq(host, base + offset, wval);
+    qom_set_uint(dev, "x-cxl-accel-len", sizeof(wval));
+    qom_set_uint(dev, "x-cxl-accel-verify", offset);
+    g_assert_cmphex(qom_get_uint(dev, "x-cxl-accel-verify-first8"), ==, wval);
+
+    qtest_quit(dev);
+    qtest_quit(host);
+    unlink(sock_path);
+    rmdir(tmpdir);
+}
+
+/*
+ * Start the device role before the host is listening. Its realize-time
+ * connect fails and the link comes up later from the reconnect
+ * timer on the IOThread, which must still run the memsize handshake so MMIO
+ * forwarding works in both directions.
+ */
+static void test_device_first_mmio(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-test-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    g_autofree char *host_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, NORMAL_MEM_SIZE, sock_path, "host");
+    g_autofree char *dev_cmd =
+        g_strdup_printf(QEMU_ACCEL_CMD, SMALL_MEM_SIZE, sock_path, "device");
+    const uint64_t offset = 0x3030;
+    QTestState *host, *dev;
+    uint64_t dev_base, host_base;
+
+    dev = qtest_init(dev_cmd);
+    g_assert_false(qom_get_bool(dev, "x-cxl-accel-peer-connected"));
+    g_assert_cmpuint(qom_get_uint(dev, "x-cxl-accel-peer-memsize"), ==, 0);
+
+    host = qtest_init(host_cmd);
+    wait_peer_connected(dev);
+    wait_peer_memsize(dev, MIB_TO_BYTES(NORMAL_MEM_SIZE));
+    wait_peer_memsize(host, MIB_TO_BYTES(SMALL_MEM_SIZE));
+
+    dev_base = mmio_setup(dev);
+    host_base = mmio_setup(host);
+
+    qom_set_uint(host, "x-cxl-accel-len", sizeof(uint64_t));
+    qom_set_uint(host, "x-cxl-accel-seed", offset);
+    g_assert_cmphex(qtest_readq(dev, dev_base + offset), ==,
+                    expected_first8(offset));
+
+    qom_set_uint(dev, "x-cxl-accel-len", sizeof(uint64_t));
+    qom_set_uint(dev, "x-cxl-accel-seed", offset);
+    g_assert_cmphex(qtest_readq(host, host_base + offset), ==,
+                    expected_first8(offset));
+
+    qtest_quit(dev);
+    qtest_quit(host);
+    unlink(sock_path);
+    rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -587,10 +790,13 @@ int main(int argc, char **argv)
     qtest_add_func("/cxl/type2/d2h_concurrent_writes",
                    test_d2h_concurrent_writes);
     qtest_add_func("/cxl/type2/d2h_oob_status", test_d2h_oob_status);
+    qtest_add_func("/cxl/type2/asymmetric_backends", test_asymmetric_backends);
     qtest_add_func("/cxl/type2/bidirectional_reads", test_bidirectional_reads);
     qtest_add_func("/cxl/type2/d2h_concurrent_many", test_d2h_concurrent_many);
     qtest_add_func("/cxl/type2/shared_iothread_roundtrip",
                    test_shared_iothread_roundtrip);
     qtest_add_func("/cxl/type2/d2h_mmio_roundtrip", test_d2h_mmio_roundtrip);
+    qtest_add_func("/cxl/type2/h2d_mmio_roundtrip", test_h2d_mmio_roundtrip);
+    qtest_add_func("/cxl/type2/device_first_mmio", test_device_first_mmio);
     return g_test_run();
 }

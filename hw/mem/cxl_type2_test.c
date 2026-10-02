@@ -10,7 +10,7 @@
 
 /*
  * Test-only QOM subclass of cxl-accel, registering extra qom-set/qom-get
- * properties used exclusively by tests/qtest/cxl-type2-test.c to initiate and
+ * properties used exclusively by tests/qtest/cxl-type2* to initiate and
  * observe D2H read/write round-trips.
  *
  * realize/reset/config accessors are all inherited unchanged from
@@ -51,10 +51,9 @@ struct CXLAccelTestDev {
 OBJECT_DECLARE_SIMPLE_TYPE(CXLAccelTestDev, CXL_ACCEL_TEST)
 
 /*
- * Initiate a single outbound D2H/H2D read of len bytes at offset. The
- * transport is currently responder-only (nothing initiates a request
- * without the not-yet-implemented MMIO-forwarding path), so this is the
- * injected "first speaker" used to start the round-trip.
+ * Initiate a single outbound D2H/H2D read of len bytes at offset. Unlike the
+ * MMIO-forwarding path, this doesn't block or bounds-check against the peer's
+ * size. Instead, the tag's completion is polled by qtest.
  */
 static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
                                      uint32_t len, Error **errp)
@@ -69,7 +68,7 @@ static void cxl_accel_test_send_read(CXLAccelDev *ct2d, uint64_t offset,
         return;
     }
 
-    if (!cxl_accel_tag_alloc(ct2d, OP_READ, offset, len, &tag)) {
+    if (!cxl_accel_tag_alloc(ct2d, OP_READ, offset, len, false, &tag)) {
         error_setg(errp, "cxl-accel-test: cannot send read, "
                          "no free tags available");
         return;
@@ -115,7 +114,7 @@ static void cxl_accel_test_send_write(CXLAccelDev *ct2d, uint64_t offset,
         return;
     }
 
-    if (!cxl_accel_tag_alloc(ct2d, OP_WRITE, offset, len, &tag)) {
+    if (!cxl_accel_tag_alloc(ct2d, OP_WRITE, offset, len, false, &tag)) {
         error_setg(errp, "cxl-accel-test: cannot send write, "
                          "no free tags available");
         return;
@@ -273,7 +272,8 @@ static void cxl_accel_test_get_completion_status(Object *obj, Visitor *v,
      * The transport IOThread resolves entries concurrently with this getter,
      * so state and status have to be sampled together under req_lock.
      */
-    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock) {
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+    {
         if (req->state == CXL_ACCEL_REQ_COMPLETE) {
             val = req->completion_status;
         }
@@ -298,7 +298,8 @@ static void cxl_accel_test_get_completion_first8(Object *obj, Visitor *v,
     CXLAccelOutstandingReq *req = &ct2d->outstanding[test->query_tag];
     uint64_t val = 0;
 
-    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock) {
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+    {
         if (req->state == CXL_ACCEL_REQ_COMPLETE) {
             val = req->completion_data;
         }
@@ -322,7 +323,10 @@ static void cxl_accel_test_set_release_tag(Object *obj, Visitor *v,
         return;
     }
 
-    cxl_accel_tag_free(ct2d, tag);
+    WITH_QEMU_LOCK_GUARD(&ct2d->req_lock)
+    {
+        cxl_accel_tag_free(ct2d, tag);
+    }
 }
 
 /*
@@ -421,6 +425,23 @@ static void cxl_accel_test_get_peer_connected(Object *obj, Visitor *v,
     visit_type_bool(v, name, &val, errp);
 }
 
+/*
+ * QOM property getter (called by `qom-get`): the peer's memory size as learned
+ * by the OP_SPECIAL handshake, or 0 if it hasn't completed on the current
+ * connection. A qtest that exercises the MMIO-forwarding path must wait for
+ * this to be nonzero, since forwarded accesses fail their bounds check until
+ * then.
+ */
+static void cxl_accel_test_get_peer_memsize(Object *obj, Visitor *v,
+                                            const char *name, void *opaque,
+                                            Error **errp)
+{
+    CXLAccelDev *ct2d = CXL_ACCEL(obj);
+    uint64_t val = qatomic_read(&ct2d->peer_memsize);
+
+    visit_type_uint64(v, name, &val, errp);
+}
+
 static void cxl_accel_test_instance_init(Object *obj)
 {
     object_property_add(obj, "x-cxl-accel-len", "uint32", NULL,
@@ -447,6 +468,8 @@ static void cxl_accel_test_instance_init(Object *obj)
                         cxl_accel_test_get_verify_first8, NULL, NULL, NULL);
     object_property_add(obj, "x-cxl-accel-peer-connected", "bool",
                         cxl_accel_test_get_peer_connected, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-peer-memsize", "uint64",
+                        cxl_accel_test_get_peer_memsize, NULL, NULL, NULL);
     object_property_add(obj, "x-cxl-accel-commit-decoder", "uint64", NULL,
                         cxl_accel_test_set_commit_decoder, NULL, NULL);
 }

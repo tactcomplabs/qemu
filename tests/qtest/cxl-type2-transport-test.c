@@ -37,6 +37,7 @@
 #define OP_READ       0x00
 #define OP_WRITE      0x01
 #define OP_COMPLETION 0x02
+#define OP_SPECIAL    0x03
 #define OP_BOGUS      0x7f /* not a valid opcode: forces frame rejection */
 
 #define STATUS_OK       0x00
@@ -47,6 +48,9 @@
 
 #define SEED_LEN  37     /* arbitrary, matches the read-write test */
 #define IN_BOUNDS 0x1000 /* an offset comfortably inside the 256M backend */
+
+/* Size the fake peer reports; same as the device's own backend */
+#define FAKE_PEER_MEM_SIZE (256ULL * 1024 * 1024)
 
 /* Usable tags are 1..255; the 256th concurrent request must be refused. */
 #define USABLE_TAGS 255
@@ -241,8 +245,54 @@ static bool recv_request(int fd, accel_hdr *hdr)
 }
 
 /*
+ * Every time the device (client) connects, its first frame is an OP_SPECIAL
+ * carrying its local memsize. Check that, then reply with our memsize to
+ * complete the handshake. Do this before reading any requests the test issues
+ * on behalf of the device, since the OP_SPECIAL frame is ahead of them on the
+ * stream.
+ */
+static void complete_handshake(int conn_fd)
+{
+    accel_hdr req_hdr;
+    uint64_t dev_size;
+
+    g_assert_true(recv_all(conn_fd, &req_hdr, HDR_SIZE, CONN_TIMEOUT_MS));
+    g_assert_cmpint(req_hdr.opcode, ==, OP_SPECIAL);
+    g_assert_cmpint(req_hdr.payload_len, ==, sizeof(dev_size));
+    g_assert_true(
+        recv_all(conn_fd, &dev_size, sizeof(dev_size), CONN_TIMEOUT_MS));
+    g_assert_cmphex(dev_size, ==, FAKE_PEER_MEM_SIZE);
+
+    const uint64_t mem_size = FAKE_PEER_MEM_SIZE;
+    const accel_hdr reply_hdr = { .opcode = OP_COMPLETION,
+                                  .tag = req_hdr.tag,
+                                  .offset = req_hdr.offset, /* unused */
+                                  .payload_len = sizeof(mem_size) };
+
+    send_all(conn_fd, &reply_hdr, HDR_SIZE);
+    send_all(conn_fd, &mem_size, sizeof(mem_size));
+}
+
+/* Bounded wait until the device has recorded our size from the handshake */
+static void wait_peer_memsize(QTestState *qts)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+
+    while (qom_get_uint(qts, "x-cxl-accel-peer-memsize") == 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+    g_assert_cmphex(qom_get_uint(qts, "x-cxl-accel-peer-memsize"), ==,
+                    FAKE_PEER_MEM_SIZE);
+}
+
+/*
  * Common setup: bind the fake-peer socket, launch the device-role QEMU, accept
- * its connection and wait until it reports the peer as connected.
+ * its connection, answer the handshake and wait until the device has both
+ * reported the peer as connected and learned its size.
+ *
+ * realize() connects to our listening socket but doesn't wait on the
+ * handshake, so qtest_init() returns with the OP_SPECIAL frame waiting for us.
  */
 static QTestState *xport_start(const char *tmpdir, const char *sock_path,
                                int *listen_fd, int *conn_fd)
@@ -252,8 +302,11 @@ static QTestState *xport_start(const char *tmpdir, const char *sock_path,
 
     *listen_fd = fake_peer_listen(sock_path);
     qts = qtest_init(cmd);
+
     *conn_fd = fake_peer_accept(*listen_fd);
+    complete_handshake(*conn_fd);
     wait_peer_connected(qts);
+    wait_peer_memsize(qts);
     return qts;
 }
 
@@ -305,6 +358,14 @@ static void test_malformed_frame(void)
     g_assert_cmpint(poll_tag_completion(qts, tag, 5), ==, STATUS_ERR_CONN);
     /* ...and the device closes and reconnects, proving the stream was reset. */
     reconn_fd = fake_peer_accept(listen_fd);
+
+    /*
+     * The old peer's size was forgotten with the old connection, and the new
+     * connection prompts the device to start another handshake
+     */
+    g_assert_cmpuint(qom_get_uint(qts, "x-cxl-accel-peer-memsize"), ==, 0);
+    complete_handshake(reconn_fd);
+    wait_peer_memsize(qts);
 
     close(reconn_fd);
     xport_cleanup(qts, listen_fd, conn_fd, sock_path, tmpdir);

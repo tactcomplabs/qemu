@@ -421,10 +421,12 @@ struct CXLType3Class {
  *
  * Whether `payload_len` bytes of are actually attached to this frame
  * depends on the opcode:
- * OP_READ         — never attached (payload_len is the requested read size)
- * OP_WRITE        — always attached (payload_len bytes to be written)
- * OP_COMPLETION   — attached iff payload_len > 0 (a successful read's result
- * data; a write-ack or a failed op will have payload_len == 0)
+ * OP_READ       — never attached (payload_len is the requested read size)
+ * OP_WRITE      — always attached (payload_len bytes to be written)
+ * OP_COMPLETION — attached iff payload_len > 0 (a successful read's result
+ * OP_SPECIAL    - special request sent by device to find peer's memory size
+ *
+ * A write completion or a failed op will have payload_len == 0
  */
 typedef struct cxl_accel_msg_hdr {
     uint8_t opcode;       /* OP_READ / OP_WRITE / OP_COMPLETION         */
@@ -438,6 +440,7 @@ typedef struct cxl_accel_msg_hdr {
 #define OP_READ       0x00
 #define OP_WRITE      0x01
 #define OP_COMPLETION 0x02
+#define OP_SPECIAL    0x03
 
 /* Status codes for OP_COMPLETION */
 #define STATUS_OK       0x00
@@ -487,7 +490,10 @@ typedef struct CXLAccelOutstandingReq {
      */
     QemuEvent complete;
 
-    /* true if there is a current thread waiting on this result */
+    /*
+     * true if a thread will block on this entry and free the tag itself;
+     * set by cxl_accel_tag_alloc()'s caller
+     */
     bool has_waiter;
 
     /* Deadline in QEMU_CLOCK_REALTIME ms; valid only when state == PENDING */
@@ -518,6 +524,15 @@ struct CXLAccelDev {
     bool connect_pending;
     size_t rx_len;
     uint8_t rx_buf[CXL_ACCEL_SOCKET_MAX_FRAME_SIZE];
+
+    /*
+     * How much memory does the peer have? Useful for detecting OOB accesses
+     * without having to make the request over the socket. Learned by the
+     * OP_SPECIAL handshake on every connection (cxl_accel_start_handshake())
+     * and zeroed when the link drops, so 0 means "not known yet". Written by
+     * the IOThread and read by vCPU threads, hence accessed with qatomic_*.
+     */
+    uint64_t peer_memsize;
 
     /*
      * Outbound frames awaiting transmission, in FIFO order. A queue (rather
@@ -663,7 +678,7 @@ void ct3d_registers(void);
 /*
  * Function declarations for cxl_type2.c, exported so that
  * hw/mem/cxl_type2_test.c (the cxl-accel-test QOM subclass used only by
- * tests/qtest/cxl-type2-test.c) can use them without duplicating logic.
+ * tests/qtest/cxl-type2-*) can use them without duplicating logic.
  */
 void cxl_accel_queue_tx(CXLAccelDev *ct2d, const struct cxl_accel_msg_hdr *hdr,
                         const void *payload, uint32_t len);
@@ -672,7 +687,7 @@ bool cxl_accel_write_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
 bool cxl_accel_read_mem(CXLAccelDev *ct2d, uint64_t dpa_offset, uint32_t len,
                         uint8_t *data);
 bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
-                         uint32_t len, uint8_t *tag_out);
+                         uint32_t len, bool has_waiter, uint8_t *tag_out);
 void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag);
 
 uint64_t cxl_device_get_timestamp(CXLDeviceState *cxlds);
