@@ -1043,7 +1043,6 @@ bool cxl_accel_tag_alloc(CXLAccelDev *ct2d, uint8_t opcode, uint64_t offset,
 void cxl_accel_tag_free(CXLAccelDev *ct2d, uint8_t tag)
 {
     if (tag != CXL_ACCEL_TAG_INVALID) {
-        QEMU_LOCK_GUARD(&ct2d->req_lock);
         ct2d->outstanding[tag].state = CXL_ACCEL_REQ_FREE;
     }
 }
