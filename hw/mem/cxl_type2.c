@@ -523,7 +523,7 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
 
     if (!vmr && !pmr) {
         trace_cxl_accel_dpa_reject(dpa_offset, len, parent->cxl_dstate.mem_size,
-                                    !!vmr, !!pmr, "no-backend");
+                                   !!vmr, !!pmr, "no-backend");
         return false;
     }
 
@@ -535,7 +535,7 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
     if (len == 0 || dpa_offset + len < dpa_offset ||
         dpa_offset + len > parent->cxl_dstate.mem_size) {
         trace_cxl_accel_dpa_reject(dpa_offset, len, parent->cxl_dstate.mem_size,
-                                    !!vmr, !!pmr, "oob");
+                                   !!vmr, !!pmr, "oob");
         return false;
     }
 
@@ -561,7 +561,7 @@ static bool cxl_accel_dpa_to_as(CXLAccelDev *ct2d, uint64_t dpa_offset,
         return true;
     }
     trace_cxl_accel_dpa_reject(dpa_offset, len, parent->cxl_dstate.mem_size,
-                                !!vmr, !!pmr, "straddle");
+                               !!vmr, !!pmr, "straddle");
     return false;
 }
 
@@ -1686,20 +1686,47 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
         msix_vector_use(pdev, i);
     }
 
-    // local accesses to the region accessible by peers go through BAR 5, set up below
+    /*
+     * Local accesses to the region accessible by peers go through BAR 5, set
+     * up below
+     */
     HostMemoryBackend *local_backend = ct2d->parent_obj.hostvmem
-                                    ? ct2d->parent_obj.hostvmem
-                                    : ct2d->parent_obj.hostpmem;
-    // NOTE: removed PCI_BASE_ADDRESS_MEM_TYPE_64, because there is no room for a double word 
-    // in config space at BAR 5. There are only 6 BARs available and BARs 1-4 and 6 are in use, 
-    // so using a double word at BAR 5 would overflow into BAR 6 which is reserved for 
-    // PCI_ROM_SLOT, so it violates spec
+                                           ? ct2d->parent_obj.hostvmem
+                                           : ct2d->parent_obj.hostpmem;
+    /*
+     * NOTE: removed PCI_BASE_ADDRESS_MEM_TYPE_64, because there is no room for
+     * a double word in config space at BAR 5. There are only 6 BARs available
+     * and BARs 1-4 and 6 are in use, so using a double word at BAR 5 would
+     * overflow into BAR 6 which is reserved for PCI_ROM_SLOT, so it violates
+     * spec
+     */
     if (local_backend) {
         MemoryRegion *local_mem = host_memory_backend_get_memory(local_backend);
-        memory_region_init_alias(&ct2d->local_bar_mr, OBJECT(pdev), "cxl-accel-local-bar",
-                              local_mem, 0, memory_region_size(local_mem));
-        pci_register_bar(pdev, 5, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_PREFETCH,
-                        &ct2d->local_bar_mr);
+        uint64_t backend_size = memory_region_size(local_mem);
+        uint64_t local_size = backend_size;
+
+        /* BAR 5 is a 32-bit BAR, so it can be at most 2 GiB */
+        if (local_size > (1ULL << 31)) {
+            local_size = 1ULL << 31;
+        }
+        /* pci_register_bar() asserts that the BAR size is a power of two */
+        if (!is_power_of_2(local_size)) {
+            local_size = pow2floor(local_size);
+        }
+        if (local_size != backend_size) {
+            warn_report("cxl-accel: local memory size 0x%" PRIx64
+                        " does not fit a 32-bit power-of-two BAR, "
+                        "BAR 5 clipped to 0x%" PRIx64,
+                        backend_size, local_size);
+        }
+
+        memory_region_init_alias(&ct2d->local_bar_mr, OBJECT(pdev),
+                                 "cxl-accel-local-bar", local_mem, 0,
+                                 local_size);
+        pci_register_bar(pdev, 5,
+                         PCI_BASE_ADDRESS_SPACE_MEMORY |
+                             PCI_BASE_ADDRESS_MEM_PREFETCH,
+                         &ct2d->local_bar_mr);
     }
 
     /* DOE Initailization */
