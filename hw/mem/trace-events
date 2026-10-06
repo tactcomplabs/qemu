@@ -24,3 +24,4 @@ cxl_accel_completion_sent(uint8_t tag, uint64_t offset, uint8_t status, uint32_t
 cxl_accel_read_completion_data(uint8_t tag, uint64_t offset, uint8_t status, uint64_t first8) "tag=%u offset=0x%" PRIx64 " status=%u first8=0x%" PRIx64
 cxl_accel_read_request_sent(uint8_t tag, uint64_t offset, uint32_t len) "tag=%u offset=0x%" PRIx64 " len=%u"
 cxl_accel_write_request_sent(uint8_t tag, uint64_t offset, uint32_t len, uint64_t first8) "tag=%u offset=0x%" PRIx64 " len=%u first8=0x%" PRIx64
+cxl_accel_dpa_reject(uint64_t dpa_offset, uint32_t len, uint64_t mem_size, int has_vmr, int has_pmr, const char *reason) "dpa_offset=0x%" PRIx64 " len=%u mem_size=0x%" PRIx64 " has_vmr=%d has_pmr=%d reason=%s"

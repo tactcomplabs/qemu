@@ -608,6 +608,10 @@ struct CXLAccelDev {
     /* Device-role reconnect state; stays NULL/0 for the host role */
     QEMUTimer *reconnect_timer;
     unsigned int reconnect_attempts;
+
+    /* MemoryRegion alias for the BAR5 so the local region and the address 
+     * space which routes to the peer instance don't collide */
+    MemoryRegion local_bar_mr;
 };
 
 #define TYPE_CXL_ACCEL "cxl-accel"
