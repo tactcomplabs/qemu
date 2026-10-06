@@ -22,6 +22,8 @@
 #include "hw/pci/pcie_port.h"
 #include "hw/pci-bridge/pci_expander_bridge.h"
 
+static GList *cxl_all_fixed_windows;
+
 static void cxl_fixed_memory_window_config(CXLState *cxl_state,
                                            CXLFixedMemoryWindowOptions *object,
                                            Error **errp)
@@ -64,9 +66,9 @@ static void cxl_fixed_memory_window_config(CXLState *cxl_state,
         fw->enc_int_gran = 0;
     }
 
+    cxl_all_fixed_windows = g_list_append(cxl_all_fixed_windows, fw);
     cxl_state->fixed_windows = g_list_append(cxl_state->fixed_windows,
                                              g_steal_pointer(&fw));
-
     return;
 }
 
@@ -317,37 +319,28 @@ static void cxl_fmws_direct_passthrough_remove(CXLType3Dev *ct3d,
     ct3d->direct_mr_fw[idx] = NULL;
 }
 
-static int cxl_fmws_direct_passthrough(Object *obj, void *opaque)
+static void cxl_fmws_direct_passthrough(gpointer data, gpointer opaque)
 {
+    CXLFixedWindow *fw = data;
     CXLDirectPTState *state = opaque;
-    CXLFixedWindow *fw;
 
-    if (!object_dynamic_cast(obj, TYPE_CXL_FMW)) {
-        return 0;
-    }
-
-    fw = CXL_FMW(obj);
-
-    /* Verify not interleaved */
-    if (!cxl_cfmws_find_device(fw, state->decoder_base, false)) {
-        return 0;
+    if (state->decoder_base < fw->base ||
+        state->decoder_base >= fw->base + fw->size) {
+        return;
     }
 
     cxl_fmws_direct_passthrough_setup(state, fw);
-
-    return 0;
 }
 
 static int update_non_interleaved(Object *obj, void *opaque)
 {
-    const int hdm_inc = R_CXL_HDM_DECODER1_BASE_LO - R_CXL_HDM_DECODER0_BASE_LO;
     bool commit = *(bool *)opaque;
     CXLType3Dev *ct3d;
     uint32_t *cache_mem;
-    unsigned int hdm_count, i;
-    int interleave_ways_dec;
-    uint32_t cap;
-    uint64_t dpa_base = 0;
+    uint32_t hdm_ctrl;
+    int iw, committed;
+    uint64_t decoder_base, decoder_size;
+    uint32_t low, high;
 
     if (!object_dynamic_cast(obj, TYPE_CXL_TYPE3)) {
         return 0;
@@ -355,67 +348,41 @@ static int update_non_interleaved(Object *obj, void *opaque)
 
     ct3d = CXL_TYPE3(obj);
     cache_mem = ct3d->cxl_cstate.crb.cache_mem_registers;
-    cap = ldl_le_p(cache_mem + R_CXL_HDM_DECODER_CAPABILITY);
-    hdm_count = cxl_decoder_count_dec(FIELD_EX32(cap,
-                                                 CXL_HDM_DECODER_CAPABILITY,
-                                                 DECODER_COUNT));
-    for (i = 0; i < hdm_count; i++) {
-        uint64_t decoder_base, decoder_size, skip;
-        uint32_t hdm_ctrl, low, high;
-        int iw, committed;
 
-        hdm_ctrl = ldl_le_p(cache_mem + R_CXL_HDM_DECODER0_CTRL + i * hdm_inc);
-        committed = FIELD_EX32(hdm_ctrl, CXL_HDM_DECODER0_CTRL, COMMITTED);
+    hdm_ctrl = cache_mem[R_CXL_HDM_DECODER0_CTRL];
+    committed = FIELD_EX32(hdm_ctrl, CXL_HDM_DECODER0_CTRL, COMMITTED);
 
-        /*
-         * Optimization: Looking for a fully committed path; if the type 3 HDM
-         * decoder is not commmitted, it cannot lie on such a path.
-         */
-        if (commit && !committed) {
-            return 0;
+    /*
+     * Optimization: Looking for a fully committed path; if the type 3 HDM
+     * decoder is not committed, it cannot lie on such a path.
+     */
+    if (commit && !committed) {
+        return 0;
+    }
+
+    low = cache_mem[R_CXL_HDM_DECODER0_SIZE_LO];
+    high = cache_mem[R_CXL_HDM_DECODER0_SIZE_HI];
+    decoder_size = ((uint64_t)high << 32) | (low & 0xf0000000);
+
+    low = cache_mem[R_CXL_HDM_DECODER0_BASE_LO];
+    high = cache_mem[R_CXL_HDM_DECODER0_BASE_HI];
+    decoder_base = ((uint64_t)high << 32) | (low & 0xf0000000);
+
+    iw = FIELD_EX32(hdm_ctrl, CXL_HDM_DECODER0_CTRL, IW);
+
+    if (iw == 0) {
+        if (!commit) {
+            cxl_fmws_direct_passthrough_remove(ct3d, decoder_base, 0);
+        } else {
+            CXLDirectPTState state = {
+                .ct3d = ct3d,
+                .decoder_base = decoder_base,
+                .decoder_size = decoder_size,
+                .dpa_base = 0,
+                .hdm_decoder_idx = 0,
+            };
+            g_list_foreach(cxl_all_fixed_windows, cxl_fmws_direct_passthrough, &state);
         }
-
-        low = ldl_le_p(cache_mem + R_CXL_HDM_DECODER0_DPA_SKIP_LO +
-                       i * hdm_inc);
-        high = ldl_le_p(cache_mem + R_CXL_HDM_DECODER0_DPA_SKIP_HI +
-                        i * hdm_inc);
-        skip = ((uint64_t)high << 32) | (low & 0xf0000000);
-        dpa_base += skip;
-
-        low = ldl_le_p(cache_mem + R_CXL_HDM_DECODER0_SIZE_LO + i * hdm_inc);
-        high = ldl_le_p(cache_mem + R_CXL_HDM_DECODER0_SIZE_HI + i * hdm_inc);
-        decoder_size = ((uint64_t)high << 32) | (low & 0xf0000000);
-
-        low = ldl_le_p(cache_mem + R_CXL_HDM_DECODER0_BASE_LO + i * hdm_inc);
-        high = ldl_le_p(cache_mem + R_CXL_HDM_DECODER0_BASE_HI + i * hdm_inc);
-        decoder_base = ((uint64_t)high << 32) | (low & 0xf0000000);
-
-        iw = FIELD_EX32(hdm_ctrl, CXL_HDM_DECODER0_CTRL, IW);
-
-        if (iw == 0) {
-            if (!commit) {
-                cxl_fmws_direct_passthrough_remove(ct3d, decoder_base, i);
-            } else {
-                CXLDirectPTState state = {
-                    .ct3d = ct3d,
-                    .decoder_base = decoder_base,
-                    .decoder_size = decoder_size,
-                    .dpa_base = dpa_base,
-                    .hdm_decoder_idx = i,
-                };
-
-                object_child_foreach_recursive(object_get_root(),
-                                               cxl_fmws_direct_passthrough,
-                                               &state);
-            }
-        }
-
-        interleave_ways_dec = cxl_interleave_ways_dec(iw, &error_fatal);
-        if (interleave_ways_dec == 0) {
-            return 0;
-        }
-
-        dpa_base += decoder_size / interleave_ways_dec;
     }
 
     return 0;

@@ -331,6 +331,8 @@ typedef enum CXLAccelSocketRole {
 
 typedef struct CXLFixedWindow CXLFixedWindow;
 
+#define CXL_HDM_DECODER_COUNT 1
+
 struct CXLType3Dev {
     /* Private */
     PCIDevice parent_obj;

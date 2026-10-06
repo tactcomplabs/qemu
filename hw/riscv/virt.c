@@ -1137,8 +1137,20 @@ static void cxl_host_state_init(RISCVVirtState *s)
     /* Map the Fixed Memory Windows above the CXL host register region. */
     base += memory_region_size(mr);
     base = ROUND_UP(base, 256 * MiB);
-    cxl_fmws_set_memmap(base, UINT64_MAX);
-    cxl_fmws_update_mmio();
+
+    if (s->cxl_devices_state.fixed_windows) {
+        GList *it;
+
+        for (it = s->cxl_devices_state.fixed_windows; it; it = it->next) {
+            CXLFixedWindow *fw = it->data;
+
+            fw->base = base;
+            memory_region_init_io(&fw->mr, OBJECT(s), &cfmws_ops, fw,
+                                  "cxl-fixed-memory-region", fw->size);
+            memory_region_add_subregion(sysmem, fw->base, &fw->mr);
+            base += fw->size;
+        }
+    }
 }
 
 static FWCfgState *create_fw_cfg(const MachineState *ms)
@@ -1286,9 +1298,9 @@ static void virt_machine_done(Notifier *notifier, void *data)
 
     cxl_hook_up_pxb_registers(s->pci_bus, &s->cxl_devices_state,
                               &error_fatal);
-
+    
     if (s->cxl_devices_state.is_enabled) {
-        cxl_fmws_link_targets(&error_fatal);
+        cxl_fmws_link_targets(&s->cxl_devices_state, &error_fatal);
     }
 
     /*
