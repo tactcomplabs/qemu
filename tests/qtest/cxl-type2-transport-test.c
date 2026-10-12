@@ -402,6 +402,94 @@ static void test_peer_disconnect(void)
 }
 
 /*
+ * Link status DVSEC layout, kept in sync with include/hw/cxl/cxl_device.h by
+ * hand like the wire constants above.
+ */
+#define LINK_STS_CONNECTED 0x1
+#define LINK_STS_READY     0x2
+#define LINK_STS_FLAGS(s)  ((s) & 0xffff)
+#define LINK_STS_GEN(s)    ((s) >> 16)
+#define LINK_CTRL_IRQ_EN   0x1
+
+/* Clear the link vector's latched pending bit */
+static void qom_clear_link_irq(QTestState *qts)
+{
+    QDict *response = qtest_qmp(qts,
+                                "{ 'execute': 'qom-set', 'arguments': "
+                                "{ 'path': %s, "
+                                "'property': 'x-cxl-accel-link-irq-pending', "
+                                "'value': false } }",
+                                DEV_PATH);
+
+    g_assert_true(qdict_haskey(response, "return"));
+    qobject_unref(response);
+}
+
+/*
+ * The register is published by a main-loop BH, so it trails the transport
+ * slightly. Wait for the flags and return the whole register.
+ */
+static uint32_t wait_link_flags(QTestState *qts, uint32_t flags)
+{
+    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    uint32_t status = 0;
+
+    while (LINK_STS_FLAGS(status) != flags) {
+        status = qom_get_uint(qts, "x-cxl-accel-link-status");
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+
+    return status;
+}
+
+/*
+ * The guest-visible link status must follow the transport: READY once the
+ * handshake is done, cleared when the peer goes away, READY again after the
+ * reconnect, with the generation incrementing on every change. The link vector
+ * is raised for each change only while the guest has enabled it.
+ */
+static void test_link_status_irq(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("cxl-type2-xport-XXXXXX", NULL);
+    g_autofree char *sock_path = g_strdup_printf("%s/cxl-accel.sock", tmpdir);
+    const uint32_t up = LINK_STS_CONNECTED | LINK_STS_READY;
+    int listen_fd, conn_fd, reconn_fd;
+    uint32_t status, prev;
+    QTestState *qts;
+
+    qts = xport_start(tmpdir, sock_path, &listen_fd, &conn_fd);
+
+    /* Link came up with the interrupt disabled: status moves, no vector */
+    status = wait_link_flags(qts, up);
+    g_assert_cmpuint(LINK_STS_GEN(status), >, 0);
+    g_assert_false(qom_get_bool(qts, "x-cxl-accel-link-irq-pending"));
+
+    qom_set_uint(qts, "x-cxl-accel-link-ctrl", LINK_CTRL_IRQ_EN);
+
+    /* Peer goes away */
+    close(conn_fd);
+    prev = status;
+    status = wait_link_flags(qts, 0);
+    g_assert_cmpuint(LINK_STS_GEN(status), !=, LINK_STS_GEN(prev));
+    g_assert_true(qom_get_bool(qts, "x-cxl-accel-link-irq-pending"));
+    qom_clear_link_irq(qts);
+
+    /* Device reconnects; READY only once the handshake is answered */
+    reconn_fd = fake_peer_accept(listen_fd);
+    status = qom_get_uint(qts, "x-cxl-accel-link-status");
+    g_assert_false(status & LINK_STS_READY);
+    complete_handshake(reconn_fd);
+    prev = status;
+    status = wait_link_flags(qts, up);
+    g_assert_cmpuint(LINK_STS_GEN(status), !=, LINK_STS_GEN(prev));
+    g_assert_true(qom_get_bool(qts, "x-cxl-accel-link-irq-pending"));
+
+    close(reconn_fd);
+    xport_cleanup(qts, listen_fd, -1, sock_path, tmpdir);
+}
+
+/*
  * A connected-but-silent peer must not hang a request forever. The watchdog
  * gives up after CXL_ACCEL_REQ_TIMEOUT_MS and fails it with STATUS_ERR_CONN.
  * This is slow (waits > 5s), so it only runs under g_test_slow().
@@ -467,6 +555,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/cxl/type2/malformed_frame", test_malformed_frame);
     qtest_add_func("/cxl/type2/peer_disconnect", test_peer_disconnect);
+    qtest_add_func("/cxl/type2/link_status_irq", test_link_status_irq);
     qtest_add_func("/cxl/type2/watchdog_timeout", test_watchdog_timeout);
     qtest_add_func("/cxl/type2/tag_exhaustion", test_tag_exhaustion);
     return g_test_run();

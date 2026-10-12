@@ -180,6 +180,27 @@ static void build_dvsecs(CXLAccelDev *ct2d)
         PCIE_FLEXBUS_PORT_DVSEC, PCIE_FLEXBUS_PORT_DVSEC_REVID_2_0, dvsec);
 }
 
+/*
+ * Peer link status DVSEC (layout in cxl_device.h). Built by hand rather than
+ * with cxl_component_create_dvsec(), which stamps the CXL consortium vendor
+ * ID on everything. This one is vendor-defined, so it carries the device's
+ * own PCI vendor ID and sits at a fixed offset the driver doesn't depend on.
+ */
+static void build_link_dvsec(PCIDevice *pdev)
+{
+    uint16_t off = CXL_ACCEL_LINK_DVSEC_OFFSET;
+
+    pcie_add_capability(pdev, PCI_EXT_CAP_ID_DVSEC, 1, off,
+                        CXL_ACCEL_LINK_DVSEC_LENGTH);
+    pci_set_long(pdev->config + off + PCIE_DVSEC_HEADER1_OFFSET,
+                 (CXL_ACCEL_LINK_DVSEC_LENGTH << 20) |
+                     pci_get_word(pdev->config + PCI_VENDOR_ID));
+    pci_set_word(pdev->config + off + PCIE_DVSEC_ID_OFFSET,
+                 CXL_ACCEL_LINK_DVSEC_ID);
+    /* Mark the enable bit as writable */
+    pdev->wmask[off + CXL_ACCEL_LINK_DVSEC_CTRL] = CXL_ACCEL_LINK_CTRL_IRQ_EN;
+}
+
 static DOEProtocol doe_cdat_prot[] = {
     { CXL_VENDOR_ID, CXL_DOE_TABLE_ACCESS, cxl_doe_cdat_rsp }, {}
 };
@@ -386,6 +407,71 @@ static void cxl_accel_invalidate_pending_reqs(CXLAccelDev *ct2d)
 }
 
 /*
+ * Recompute the guest-visible link status from the transport state and, if
+ * it changed, bump the generation and kick link_bh to publish it. Called by
+ * whichever thread changed peer_connected or peer_memsize. This is usually the
+ * IOThread, but also the main thread when realize connects synchronously,
+ * hence the cmpxchg.
+ */
+static void cxl_accel_update_link_status(CXLAccelDev *ct2d)
+{
+    uint32_t flags = 0;
+    uint32_t old, new, seen;
+
+    if (ct2d->peer_connected) {
+        flags |= CXL_ACCEL_LINK_STS_CONNECTED;
+        if (qatomic_read(&ct2d->peer_memsize)) {
+            flags |= CXL_ACCEL_LINK_STS_READY;
+        }
+    }
+
+    old = qatomic_read(&ct2d->link_status);
+    for (;;) {
+        if ((old & CXL_ACCEL_LINK_STS_FLAGS_MASK) == flags) {
+            return; /* no change to link status */
+        }
+        /* Increment the link counter and merge in new flags */
+        new = (((old >> CXL_ACCEL_LINK_STS_GEN_SHIFT) + 1)
+               << CXL_ACCEL_LINK_STS_GEN_SHIFT) |
+              flags;
+        seen = qatomic_cmpxchg(&ct2d->link_status, old, new);
+        if (seen == old) {
+            break;
+        }
+        old = seen;
+    }
+
+    trace_cxl_accel_link_status(ct2d->socket_path, new);
+    if (ct2d->link_bh) {
+        qemu_bh_schedule(ct2d->link_bh);
+    }
+}
+
+/*
+ * Publish link_status into config space and raise the link vector. Runs on
+ * the main loop under the BQL, which is what guards both config space and
+ * the MSI-X table/PBA against concurrent guest writes.
+ */
+static void cxl_accel_link_bh_cb(void *opaque)
+{
+    CXLAccelDev *ct2d = opaque;
+    PCIDevice *pdev = PCI_DEVICE(ct2d);
+    uint8_t *dvsec = pdev->config + CXL_ACCEL_LINK_DVSEC_OFFSET;
+    uint32_t status = qatomic_read(&ct2d->link_status);
+
+    if (pci_get_long(dvsec + CXL_ACCEL_LINK_DVSEC_STATUS) == status) {
+        return; /* no change in status, forgo notification */
+    }
+    pci_set_long(dvsec + CXL_ACCEL_LINK_DVSEC_STATUS, status);
+
+    /* Notify, if interrupts are enabled */
+    if (pci_get_word(dvsec + CXL_ACCEL_LINK_DVSEC_CTRL) &
+        CXL_ACCEL_LINK_CTRL_IRQ_EN) {
+        msix_notify(pdev, CXL_ACCEL_LINK_MSIX_VEC);
+    }
+}
+
+/*
  * Close socket resources after error, peer closure, or teardown
  *
  * Discern whether to schedule a device-side reconnect attempt
@@ -418,6 +504,7 @@ static void cxl_accel_close_peer(CXLAccelDev *ct2d, bool should_reconnect)
      * memsizes.
      */
     qatomic_set(&ct2d->peer_memsize, 0);
+    cxl_accel_update_link_status(ct2d);
 
     /*
      * Destroy both queued and pending transactions. Requests are invalidated
@@ -669,6 +756,7 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
                 memcpy(&peer_size, payload, sizeof(peer_size));
                 qatomic_set(&ct2d->peer_memsize, peer_size);
                 trace_cxl_accel_peer_memsize(ct2d->socket_path, peer_size);
+                cxl_accel_update_link_status(ct2d);
             }
             cxl_accel_tag_free(ct2d, hdr->tag);
             return true;
@@ -713,6 +801,7 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
         memcpy(&peer_size, payload, sizeof(peer_size));
         qatomic_set(&ct2d->peer_memsize, peer_size);
         trace_cxl_accel_peer_memsize(ct2d->socket_path, peer_size);
+        cxl_accel_update_link_status(ct2d);
 
         rsp.payload_len = sizeof(local_memsize);
         rsp_payload = g_malloc(rsp.payload_len);
@@ -1093,6 +1182,7 @@ static void cxl_accel_start_handshake(CXLAccelDev *ct2d)
 static void cxl_accel_link_up(CXLAccelDev *ct2d)
 {
     trace_cxl_accel_peer_connected(ct2d->socket_path, ct2d->socket_role_str);
+    cxl_accel_update_link_status(ct2d);
 
     if (ct2d->socket_role == CXL_ACCEL_SOCKET_ROLE_DEVICE) {
         cxl_accel_start_handshake(ct2d);
@@ -1333,6 +1423,15 @@ static void cxl_accel_reset(DeviceState *dev)
     cxl_component_register_init_common(reg_state, write_msk, CXL3_TYPE2_DEVICE);
     cxl_device_register_init_common(&ct3d->cxl_dstate);
     cxl_accel_reclaim_orphan_tags(ct2d);
+
+    /*
+     * Like the rest of the transport, link status survives reset (the
+     * status register is left alone); only the guest's interrupt enable is
+     * cleared.
+     */
+    pci_set_word(PCI_DEVICE(ct2d)->config + CXL_ACCEL_LINK_DVSEC_OFFSET +
+                     CXL_ACCEL_LINK_DVSEC_CTRL,
+                 0);
 }
 
 /* Set up listener socket at socket_path on host */
@@ -1434,6 +1533,7 @@ static void cxl_accel_accept(void *opaque)
     ct2d->peer_connected = true;
     ct2d->connect_pending = false;
     trace_cxl_accel_peer_connected(ct2d->socket_path, ct2d->socket_role_str);
+    cxl_accel_update_link_status(ct2d);
 
     /*
      * Rearm rather than installing a read-only handler: a producer may have
@@ -1600,6 +1700,16 @@ static void cxl_accel_cleanup_socket_state(CXLAccelDev *ct2d)
         ct2d->tx_bh = NULL;
     }
 
+    /*
+     * The quiesce above may itself have scheduled link_bh (close_peer). Safe
+     * to delete here: we hold the BQL, so it can't be running, and the
+     * IOThread no longer has anything that could schedule it again.
+     */
+    if (ct2d->link_bh) {
+        qemu_bh_delete(ct2d->link_bh);
+        ct2d->link_bh = NULL;
+    }
+
     for (int i = 0; i < CXL_ACCEL_TAG_COUNT; i++) {
         qemu_event_destroy(&ct2d->outstanding[i].complete);
     }
@@ -1640,7 +1750,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     ComponentRegisters *regs = &cxl_cstate->crb;
     MemoryRegion *mr = &regs->component_registers;
     uint8_t *pci_conf = pdev->config;
-    unsigned short msix_num = 6;
+    unsigned short msix_num = CXL_ACCEL_MSIX_NUM;
     int i, rc, ret;
 
     QTAILQ_INIT(&ct3d->error_list);
@@ -1661,6 +1771,7 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
 
     ct3d->cxl_cstate.pdev = pdev;
     build_dvsecs(ct2d);
+    build_link_dvsec(pdev);
 
     regs->special_ops = g_new0(MemoryRegionOps, 1);
     regs->special_ops->write = ct3d_reg_write;
@@ -1815,6 +1926,9 @@ static void cxl_accel_realize(PCIDevice *pdev, Error **errp)
     aio_context_ref(ct2d->ctx);
 
     ct2d->tx_bh = aio_bh_new(ct2d->ctx, cxl_accel_tx_bh_cb, ct2d);
+    /* Main loop, not ct2d->ctx: see cxl_accel_link_bh_cb() */
+    ct2d->link_status = 0;
+    ct2d->link_bh = qemu_bh_new(cxl_accel_link_bh_cb, ct2d);
     ct2d->watchdog_timer = aio_timer_new(ct2d->ctx, QEMU_CLOCK_REALTIME,
                                          SCALE_MS, cxl_accel_watchdog_cb, ct2d);
     timer_mod(ct2d->watchdog_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
