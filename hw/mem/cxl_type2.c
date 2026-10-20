@@ -723,6 +723,16 @@ static bool cxl_accel_handle_frame(CXLAccelDev *ct2d,
                                  payload)) {
             rsp.status = STATUS_ERR_IO;
         }
+        /*
+         * NOTE: Claude wants to put a write fence here, as the two-write send
+         * mentioned in the UCX plan may become visible to the receiving vCPU in
+         * reverse order. This can only happen on a weakly-ordered host (i.e.
+         * RISC-V). I'm not entirely sure this is necessary, since each write
+         * is a synchronous trip over the socket, whose send/recv syscalls
+         * almost surely contain fence instructions. Put it here anyways, since
+         * the performance penalty is negligible on all hosts.
+         */
+        smp_wmb();
         break;
 
     case OP_COMPLETION: {
