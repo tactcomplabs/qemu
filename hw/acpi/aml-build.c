@@ -2266,9 +2266,10 @@ void build_tpm2(GArray *table_data, BIOSLinker *linker, GArray *tcpalog,
 }
 #endif
 
-Aml *build_crs(PCIHostState *host, CrsRangeSet *range_set, uint32_t io_offset,
-               uint32_t mmio32_offset, uint64_t mmio64_offset,
-               uint16_t bus_nr_offset)
+Aml *build_crs_pad(PCIHostState *host, CrsRangeSet *range_set,
+                   uint32_t io_offset, uint32_t mmio32_offset,
+                   uint64_t mmio64_offset, uint16_t bus_nr_offset,
+                   uint64_t pad32_base, uint64_t pad32_limit)
 {
     Aml *crs = aml_resource_template();
     CrsRangeSet temp_range_set;
@@ -2388,6 +2389,11 @@ Aml *build_crs(PCIHostState *host, CrsRangeSet *range_set, uint32_t io_offset,
         crs_range_insert(range_set->io_ranges, entry->base, entry->limit);
     }
 
+    /* Optional extra 32-bit window; merges with overlapping ranges */
+    if (pad32_limit > pad32_base) {
+        crs_range_insert(temp_range_set.mem_ranges, pad32_base, pad32_limit);
+    }
+
     crs_range_merge(temp_range_set.mem_ranges);
     for (i = 0; i < temp_range_set.mem_ranges->len; i++) {
         entry = g_ptr_array_index(temp_range_set.mem_ranges, i);
@@ -2426,6 +2432,14 @@ Aml *build_crs(PCIHostState *host, CrsRangeSet *range_set, uint32_t io_offset,
                             max_bus - pci_bus_num(host->bus) + 1));
 
     return crs;
+}
+
+Aml *build_crs(PCIHostState *host, CrsRangeSet *range_set, uint32_t io_offset,
+               uint32_t mmio32_offset, uint64_t mmio64_offset,
+               uint16_t bus_nr_offset)
+{
+    return build_crs_pad(host, range_set, io_offset, mmio32_offset,
+                         mmio64_offset, bus_nr_offset, 0, 0);
 }
 
 /* ACPI 5.0: 6.4.3.8.2 Serial Bus Connection Descriptors */

@@ -7,27 +7,16 @@
 #include "hw/pci/pcie_host.h"
 #include "hw/acpi/cxl.h"
 
-static void acpi_dsdt_add_pci_route_table(Aml *dev, uint32_t irq)
+static void acpi_dsdt_add_gsi_links(Aml *scope, uint32_t irq)
 {
     Aml *method, *crs;
-    int i, slot_no;
+    int i;
 
-    /* Declare the PCI Routing Table. */
-    Aml *rt_pkg = aml_varpackage(PCI_SLOT_MAX * PCI_NUM_PINS);
-    for (slot_no = 0; slot_no < PCI_SLOT_MAX; slot_no++) {
-        for (i = 0; i < PCI_NUM_PINS; i++) {
-            int gsi = (i + slot_no) % PCI_NUM_PINS;
-            Aml *pkg = aml_package(4);
-            aml_append(pkg, aml_int((slot_no << 16) | 0xFFFF));
-            aml_append(pkg, aml_int(i));
-            aml_append(pkg, aml_name("GSI%d", gsi));
-            aml_append(pkg, aml_int(0));
-            aml_append(rt_pkg, pkg);
-        }
-    }
-    aml_append(dev, aml_name_decl("_PRT", rt_pkg));
-
-    /* Create GSI link device */
+    /*
+     * Declare the GSI link devices once, in the parent scope, instead of
+     * inside every host bridge. On RISC-V, Linux makes a host bridge depend
+     * on the link devices named in its _PRT, so they must not be its children.
+     */
     for (i = 0; i < PCI_NUM_PINS; i++) {
         uint32_t irqs = irq + i;
         Aml *dev_gsi = aml_device("GSI%d", i);
@@ -45,8 +34,28 @@ static void acpi_dsdt_add_pci_route_table(Aml *dev, uint32_t irq)
         aml_append(dev_gsi, aml_name_decl("_CRS", crs));
         method = aml_method("_SRS", 1, AML_NOTSERIALIZED);
         aml_append(dev_gsi, method);
-        aml_append(dev, dev_gsi);
+        aml_append(scope, dev_gsi);
     }
+}
+
+static void acpi_dsdt_add_pci_route_table(Aml *dev, uint32_t irq)
+{
+    int i, slot_no;
+
+    /* Declare the PCI Routing Table. */
+    Aml *rt_pkg = aml_varpackage(PCI_SLOT_MAX * PCI_NUM_PINS);
+    for (slot_no = 0; slot_no < PCI_SLOT_MAX; slot_no++) {
+        for (i = 0; i < PCI_NUM_PINS; i++) {
+            int gsi = (i + slot_no) % PCI_NUM_PINS;
+            Aml *pkg = aml_package(4);
+            aml_append(pkg, aml_int((slot_no << 16) | 0xFFFF));
+            aml_append(pkg, aml_int(i));
+            aml_append(pkg, aml_name("GSI%d", gsi));
+            aml_append(pkg, aml_int(0));
+            aml_append(rt_pkg, pkg);
+        }
+    }
+    aml_append(dev, aml_name_decl("_PRT", rt_pkg));
 }
 
 static void acpi_dsdt_add_pci_osc(Aml *dev)
@@ -134,6 +143,8 @@ void acpi_dsdt_add_gpex(Aml *scope, struct GPEXConfig *cfg)
     CrsRangeEntry *entry;
     int i;
 
+    acpi_dsdt_add_gsi_links(scope, cfg->irq);
+
     /* start to construct the tables for pxb */
     crs_range_set_init(&crs_range_set);
     if (bus) {
@@ -181,8 +192,21 @@ void acpi_dsdt_add_gpex(Aml *scope, struct GPEXConfig *cfg)
              * 1. The resources the pci-brige/pcie-root-port need.
              * 2. The resources the devices behind pxb need.
              */
-            crs = build_crs(PCI_HOST_BRIDGE(BUS(bus)->parent), &crs_range_set,
-                            cfg->pio.base, 0, 0, 0);
+            /*
+             * Linux sizes a bridge window at ~1.5x its largest BAR and
+             * reassigns BARs itself, so a window derived only from what
+             * firmware assigned is too small for the 32-bit cxl-accel BAR 5.
+             * Give CXL host bridges a generous 32-bit window as well.
+             */
+            uint64_t pad_base = 0, pad_limit = 0;
+            if (is_cxl && cfg->mmio32.size) {
+                uint64_t pad = MIN((uint64_t)512 << 20, cfg->mmio32.size / 2);
+                pad_limit = cfg->mmio32.base + cfg->mmio32.size - 1;
+                pad_base = pad_limit - pad + 1;
+            }
+            crs = build_crs_pad(PCI_HOST_BRIDGE(BUS(bus)->parent),
+                                &crs_range_set, cfg->pio.base, 0, 0, 0,
+                                pad_base, pad_limit);
             aml_append(dev, aml_name_decl("_CRS", crs));
 
             if (is_cxl) {

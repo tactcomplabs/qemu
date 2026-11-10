@@ -252,6 +252,15 @@ static void cxl_fmws_direct_passthrough_setup(CXLDirectPTState *state,
     g_autofree char *direct_mr_name;
     unsigned int idx = state->hdm_decoder_idx;
 
+    /*
+     * cxl-accel forwards accesses to the CXL.mem window to its peer, so
+     * the window must stay on the MMIO path instead of being aliased onto
+     * the device's own backing store.
+     */
+    if (object_dynamic_cast(OBJECT(ct3d), "cxl-accel")) {
+        return;
+    }
+
     if (ct3d->hostvmem) {
         MemoryRegion *vmr = host_memory_backend_get_memory(ct3d->hostvmem);
 
