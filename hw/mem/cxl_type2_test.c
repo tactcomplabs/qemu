@@ -3,6 +3,7 @@
 #include "qapi/visitor.h"
 #include "qom/object.h"
 #include "hw/cxl/cxl_device.h"
+#include "hw/pci/msix.h"
 #include "trace.h"
 
 #define TYPE_CXL_ACCEL_TEST "cxl-accel-test"
@@ -442,6 +443,70 @@ static void cxl_accel_test_get_peer_memsize(Object *obj, Visitor *v,
     visit_type_uint64(v, name, &val, errp);
 }
 
+/*
+ * QOM property getter (called by `qom-get`): the link status DVSEC register
+ * as the guest would read it from config space, i.e. after link_bh has
+ * published it, not the transport's internal copy.
+ */
+static void cxl_accel_test_get_link_status(Object *obj, Visitor *v,
+                                           const char *name, void *opaque,
+                                           Error **errp)
+{
+    uint32_t val = pci_get_long(PCI_DEVICE(obj)->config +
+                                CXL_ACCEL_LINK_DVSEC_OFFSET +
+                                CXL_ACCEL_LINK_DVSEC_STATUS);
+
+    visit_type_uint32(v, name, &val, errp);
+}
+
+/*
+ * QOM property setter (called by `qom-set`): write the link DVSEC control
+ * register, as a guest driver would to enable the link interrupt. A qtest
+ * has no firmware to map extended config space for it.
+ */
+static void cxl_accel_test_set_link_ctrl(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    uint16_t val;
+
+    if (!visit_type_uint16(v, name, &val, errp)) {
+        return;
+    }
+    pci_set_word(PCI_DEVICE(obj)->config + CXL_ACCEL_LINK_DVSEC_OFFSET +
+                     CXL_ACCEL_LINK_DVSEC_CTRL,
+                 val & CXL_ACCEL_LINK_CTRL_IRQ_EN);
+}
+
+/*
+ * QOM property getter/setter for the link vector's MSI-X pending bit. With no
+ * guest to enable MSI-X the function stays masked, so msix_notify() latches
+ * the pending bit instead of sending a message; that is what a qtest can see.
+ * Setting it (to any value) clears the bit.
+ */
+static void cxl_accel_test_get_link_irq_pending(Object *obj, Visitor *v,
+                                                const char *name, void *opaque,
+                                                Error **errp)
+{
+    PCIDevice *pdev = PCI_DEVICE(obj);
+    bool val = pdev->msix_pba[CXL_ACCEL_LINK_MSIX_VEC / 8] &
+               (1 << (CXL_ACCEL_LINK_MSIX_VEC % 8));
+
+    visit_type_bool(v, name, &val, errp);
+}
+
+static void cxl_accel_test_set_link_irq_pending(Object *obj, Visitor *v,
+                                                const char *name, void *opaque,
+                                                Error **errp)
+{
+    bool val;
+
+    if (!visit_type_bool(v, name, &val, errp)) {
+        return;
+    }
+    msix_clr_pending(PCI_DEVICE(obj), CXL_ACCEL_LINK_MSIX_VEC);
+}
+
 static void cxl_accel_test_instance_init(Object *obj)
 {
     object_property_add(obj, "x-cxl-accel-len", "uint32", NULL,
@@ -472,6 +537,13 @@ static void cxl_accel_test_instance_init(Object *obj)
                         cxl_accel_test_get_peer_memsize, NULL, NULL, NULL);
     object_property_add(obj, "x-cxl-accel-commit-decoder", "uint64", NULL,
                         cxl_accel_test_set_commit_decoder, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-link-status", "uint32",
+                        cxl_accel_test_get_link_status, NULL, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-link-ctrl", "uint16", NULL,
+                        cxl_accel_test_set_link_ctrl, NULL, NULL);
+    object_property_add(obj, "x-cxl-accel-link-irq-pending", "bool",
+                        cxl_accel_test_get_link_irq_pending,
+                        cxl_accel_test_set_link_irq_pending, NULL, NULL);
 }
 
 static const TypeInfo cxl_accel_test_info = {

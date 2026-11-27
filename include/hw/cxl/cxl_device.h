@@ -457,6 +457,38 @@ typedef struct cxl_accel_msg_hdr {
 #define CXL_ACCEL_TAG_INVALID 0   /* tags [1-255] can be used */
 #define CXL_ACCEL_TAG_COUNT   256 /* tag is uint8_t */
 
+/*
+ * Vendor-specific DVSEC exposing the state of the peer link to the guest,
+ * so a driver can tell when forwarded accesses will fail instead of reading
+ * whatever a failed MMIO leaves behind. Placed in the config space gap
+ * between the DOE capability (0x190) and AER (0x200).
+ *
+ *   0x00  Extended capability header (32 bits)
+ *   0x04  DVSEC header 1 (vendor = device's PCI vendor, rev 0, length 0x10)
+ *   0x08  DVSEC ID (16 bits)
+ *   0x0a  Control (16 bits, RW): bit 0 = raise MSI-X on link status change
+ *   0x0c  Link status (32 bits, RO):
+ *           bit 0      CONNECTED: a socket to the peer is up
+ *           bit 1      READY: memsize handshake done, MMIO is forwarded
+ *           bits 31:16 GENERATION: bumped on every change, wraps
+ *
+ * A status change raises CXL_ACCEL_LINK_MSIX_VEC if enabled in Control.
+ */
+#define CXL_ACCEL_LINK_DVSEC_OFFSET   0x1b0
+#define CXL_ACCEL_LINK_DVSEC_LENGTH   0x10
+#define CXL_ACCEL_LINK_DVSEC_ID       0x8000 /* arbitrary ID */
+#define CXL_ACCEL_LINK_DVSEC_CTRL     0x0a
+#define CXL_ACCEL_LINK_DVSEC_STATUS   0x0c
+#define CXL_ACCEL_LINK_CTRL_IRQ_EN    (1 << 0)
+#define CXL_ACCEL_LINK_STS_CONNECTED  (1 << 0)
+#define CXL_ACCEL_LINK_STS_READY      (1 << 1)
+#define CXL_ACCEL_LINK_STS_GEN_SHIFT  16
+#define CXL_ACCEL_LINK_STS_FLAGS_MASK 0xffff
+
+/* Type 3 uses vectors 0-5 (mailbox and event logs) */
+#define CXL_ACCEL_LINK_MSIX_VEC 6
+#define CXL_ACCEL_MSIX_NUM      7
+
 /* State of a memory request */
 typedef enum CXLAccelReqState {
     CXL_ACCEL_REQ_FREE = 0,
@@ -614,8 +646,20 @@ struct CXLAccelDev {
     QEMUTimer *reconnect_timer;
     unsigned int reconnect_attempts;
 
-    /* MemoryRegion alias for the BAR5 so the local region and the address 
-     * space which routes to the peer instance don't collide */
+    /*
+     * Guest-visible link status (CXL_ACCEL_LINK_STS_* layout). Computed by
+     * the transport threads with qatomic_* and copied into config space by
+     * link_bh, which runs on the main loop. Config space and the MSI-X table
+     * are only ever touched under the BQL, so the IOThread must not call
+     * msix_notify() itself.
+     */
+    uint32_t link_status;
+    QEMUBH *link_bh;
+
+    /*
+     * MemoryRegion alias for the BAR5 so the local region and the address
+     * space which routes to the peer instance don't collide
+     */
     MemoryRegion local_bar_mr;
 };
 
